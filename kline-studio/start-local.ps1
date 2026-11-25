@@ -10,9 +10,14 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
   throw 'Node.js 20+ was not found. Install it from https://nodejs.org/ and run this script again.'
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $projectRoot 'node_modules\.bin\vite.cmd'))) {
+$packageManifest = Get-Content -LiteralPath (Join-Path $projectRoot 'package.json') -Raw | ConvertFrom-Json
+$directDependencies = @($packageManifest.dependencies.PSObject.Properties.Name) + @($packageManifest.devDependencies.PSObject.Properties.Name)
+$missingDependencies = @($directDependencies | Where-Object { -not (Test-Path -LiteralPath (Join-Path $projectRoot "node_modules\$_\package.json")) })
+if ($missingDependencies.Count -gt 0 -or -not (Test-Path -LiteralPath (Join-Path $projectRoot 'node_modules\.bin\vite.cmd'))) {
   Write-Host 'Installing dependencies for the first run...' -ForegroundColor Cyan
-  npm ci
+  $installLogDirectory = Join-Path $env:LOCALAPPDATA 'KlineStudio\logs'
+  New-Item -ItemType Directory -Path $installLogDirectory -Force | Out-Null
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'scripts\install-dependencies.ps1') -LogPath (Join-Path $installLogDirectory 'first-start-dependencies.log')
   if ($LASTEXITCODE -ne 0) {
     throw "npm ci failed with exit code $LASTEXITCODE"
   }
@@ -43,6 +48,9 @@ if ($internetSettings.ProxyEnable -eq 1 -and $internetSettings.ProxyServer) {
 }
 
 Write-Host "Kline Studio is starting at http://127.0.0.1:$Port/" -ForegroundColor Green
+# Keep the local sync/deploy middleware while using React's production runtime.
+# Development performance tracks expand large historical candle props during commits.
+$env:NODE_ENV = 'production'
 npm run dev -- --host 127.0.0.1 --port $Port --strictPort
 if ($LASTEXITCODE -ne 0) {
   throw "Kline Studio exited with code $LASTEXITCODE"

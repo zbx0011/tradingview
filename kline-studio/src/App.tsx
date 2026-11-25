@@ -68,6 +68,7 @@ import { ALL_DRAWING_TOOLS, getTool, shouldExitDrawingMode } from './lib/toolCat
 import { clearWorkspace, loadWorkspace, saveWorkspace } from './lib/persistence'
 import { usePageState, loadPageValue, savePageValue } from './lib/pageState'
 import { loadChartView } from './lib/chartViewPersistence'
+import type { TradeLabelViewport } from './lib/tradeEndpointLabelLayout'
 import { decisionExerciseNavigationDirection, isChartAnnotationVisibilityShortcut, isEditableShortcutTarget, parseIntervalShortcut, resolveHistoryShortcut, TRADINGVIEW_SHORTCUTS } from './lib/shortcuts'
 import { aggregateCandles, formatPrice, generateCandles, INTERVALS, SYMBOLS, type Candle, type IntervalId, type SymbolId } from './lib/market'
 import {
@@ -229,6 +230,8 @@ async function copyTextToClipboard(text: string) {
   return copied
 }
 
+const EMPTY_CHART_LAYERS: never[] = []
+
 function App() {
   const saved = useMemo(() => loadWorkspace(), [])
   const apprenticeMode = useMemo(() => new URLSearchParams(window.location.search).get('apprentice') === 'al-swing-v1', [])
@@ -306,7 +309,8 @@ function App() {
     lockedCursorX: number | null
     alertY: Record<string, number | null>
     orderY: Record<string, number | null>
-  }>({ lockedCursorX: null, alertY: {}, orderY: {} })
+    tradeLabelViewport: TradeLabelViewport | null
+  }>({ lockedCursorX: null, alertY: {}, orderY: {}, tradeLabelViewport: null })
   const [live, setLive] = usePageState('live', false)
   const [liveTick, setLiveTick] = useState(0)
   const [replayPanelOpen, setReplayPanelOpen] = usePageState('replayPanelOpen', false)
@@ -592,21 +596,12 @@ function App() {
     const dataset = researchSignalDataset(visibleResearchSignalSourceIds[0])
     return mergeCandleHistory([dataset?.windows.flatMap((window) => window.bars ?? []) ?? []])
   }, [apprenticeMode, decisionMode, interval, visibleResearchSignalSourceIds])
-  const marketBaseData = useMemo(() => {
-    if (apprenticeMode && symbol === 'XAUUSD' && interval === '5m' && apprenticeBars.length > 0) return [...apprenticeBars]
-    if (minuteHistory?.length) return interval === '1m' ? minuteHistory : aggregateCandles(minuteHistory, INTERVALS[interval].seconds)
-    return generateCandles(symbol, interval, 1800)
-  }, [apprenticeBars, apprenticeMode, interval, minuteHistory, symbol])
   const apprenticeFocusRange = useMemo(() => {
     if (!apprenticeMode || apprenticeBars.length <= 557) return null
     const start = apprenticeBars[216]
     const end = apprenticeBars[557]
     return start && end ? { startTime: start.time, endTime: end.time } : null
   }, [apprenticeBars, apprenticeMode])
-  const baseData = useMemo(
-    () => researchFrozenBars.length > 0 ? mergeCandleHistory([marketBaseData, researchFrozenBars]) : marketBaseData,
-    [marketBaseData, researchFrozenBars],
-  )
   const decisionSubject = activeDecisionCandidate
   const decisionMinuteHistory = useMemo(() => {
     if (!decisionSubject) return null
@@ -649,24 +644,11 @@ function App() {
   // after a refresh or hot update while keeping any edits in local state.
   const effectiveDecisionRiskDraft = decisionRiskDraft ?? decisionRiskFallback
   const isMarketHistory = marketStatus.kind !== 'simulated'
-  const liveData = useMemo(() => {
-    if (isMarketHistory) return baseData
-    if (!live || liveTick === 0) return baseData
-    const next = baseData.map((item) => ({ ...item }))
-    const last = next.at(-1)!
-    const change = Math.sin(liveTick * 0.83) * symbolInfo.volatility * last.open * 0.75
-    last.close = Math.max(0.01, last.open + change)
-    last.high = Math.max(last.high, last.close)
-    last.low = Math.min(last.low, last.close)
-    last.volume += liveTick * 7
-    return next
-  }, [baseData, isMarketHistory, live, liveTick, symbolInfo.volatility])
   const chartSeconds = INTERVALS[interval].seconds
   const availableReplayResolutions = useMemo(() => replayResolutions(interval), [interval])
   const effectiveReplayResolution = replayAutoResolution || !availableReplayResolutions.some((item) => item.seconds === replayResolutionSeconds)
     ? chartSeconds
     : replayResolutionSeconds
-  const normalizedReplayCursor = replayCursor === null ? null : Math.min(baseData.at(-1)!.time + chartSeconds, Math.max(baseData[0].time, replayCursor))
   const decisionCutoff = useMemo(() => {
     return activeDecisionAttempt && activeDecisionCandidate
       ? intervalCutoffTime(activeDecisionAttempt.cursorTime, intervalSeconds(activeDecisionCandidate.interval))
@@ -774,6 +756,30 @@ function App() {
     const minutes = nqMinutes.slice(lowerBound(nqMinutes, from), lowerBound(nqMinutes, manualCutoff))
     return aggregateMinutes(minutes, INTERVALS[interval].seconds)
   }, [interval, manualCutoff, manualDays, manualSession, nqMinutes])
+  const marketBaseData = useMemo(() => {
+    if (apprenticeMode && symbol === 'XAUUSD' && interval === '5m' && apprenticeBars.length > 0) return [...apprenticeBars]
+    // A manual paper already has a bounded, causal candle series.
+    if (manualData?.length) return manualData
+    if (minuteHistory?.length) return interval === '1m' ? minuteHistory : aggregateCandles(minuteHistory, INTERVALS[interval].seconds)
+    return generateCandles(symbol, interval, 1800)
+  }, [apprenticeBars, apprenticeMode, interval, manualData, minuteHistory, symbol])
+  const baseData = useMemo(
+    () => researchFrozenBars.length > 0 ? mergeCandleHistory([marketBaseData, researchFrozenBars]) : marketBaseData,
+    [marketBaseData, researchFrozenBars],
+  )
+  const liveData = useMemo(() => {
+    if (isMarketHistory || manualData) return baseData
+    if (!live || liveTick === 0) return baseData
+    const next = baseData.map((item) => ({ ...item }))
+    const last = next.at(-1)!
+    const change = Math.sin(liveTick * 0.83) * symbolInfo.volatility * last.open * 0.75
+    last.close = Math.max(0.01, last.open + change)
+    last.high = Math.max(last.high, last.close)
+    last.low = Math.min(last.low, last.close)
+    last.volume += liveTick * 7
+    return next
+  }, [baseData, isMarketHistory, live, liveTick, manualData, symbolInfo.volatility])
+  const normalizedReplayCursor = replayCursor === null ? null : Math.min(baseData.at(-1)!.time + chartSeconds, Math.max(baseData[0].time, replayCursor))
   const manualLastMinute = useMemo(() => manualSession && nqMinutes && manualCutoff !== null ? lastRevealedMinute(nqMinutes, manualCutoff) : null, [manualCutoff, manualSession, nqMinutes])
   const manualPosition = manualActiveSession ? manualOpenTrade(manualActiveSession) : null
   const manualCurrentBarTime = manualLastMinute ? barTimeFor(manualLastMinute.time, interval) : null
@@ -808,6 +814,9 @@ function App() {
     if (!candles?.length || chartBarSeconds(candles) !== 60) return undefined
     return { candles, endTime: Math.min(endTime, data[data.length - 1].time + chartSeconds) }
   }, [apprenticeMode, availableDecisionHistoryBySymbol, chartSeconds, data, decisionCutoff, decisionMinuteHistory, decisionMode, decisionOverviewCandidate, decisionOverviewMode, decisionOverviewSession, fullReviewCandidate, fullReviewSession, interval, manualCutoff, manualData, minuteHistory, normalizedReplayCursor, nqMinutes, replaySelecting, researchFrozenBars.length])
+  // Keep the full minute tape behind an accessor. React's development performance
+  // tracks recursively compare props and would otherwise expand millions of bars.
+  const getThreePushMinuteSource = useCallback(() => threePushMinuteSource, [threePushMinuteSource])
   const returningToLatestRef = useRef(false)
   useEffect(() => {
     if (!returningToLatestRef.current || replayCursor !== null) return
@@ -1329,7 +1338,8 @@ function App() {
   // its visible logical range as key 1 reveals each candle, matching ordinary
   // custom practice and preventing horizontal/vertical layout jumps.
 
-  // Layout effect: alert / order lines and the locked cursor must move in the same
+  const showManualTradeLabels = Boolean(manualSession?.trades.length) && !chartAnnotationsHidden && !manualLossHideDetails
+  // Layout effect: chart labels, price lines and the locked cursor must move in the same
   // frame as the candles, not one frame later.
   useLayoutEffect(() => {
     const chart = chartRef.current
@@ -1346,8 +1356,9 @@ function App() {
       lockedCursorX: lockedCursorTime === null ? null : chart.timeToCoordinate(lockedCursorTime),
       alertY,
       orderY,
+      tradeLabelViewport: showManualTradeLabels ? chart.getTradeLabelViewport() : null,
     })
-  }, [chartAlerts, data, decisionCurrentCandle, decisionMode, drawingProjectionTick, lockedCursorTime, manualMode, manualInitialRiskDraft, manualDialog, interval, paperOrders, symbol])
+  }, [chartAlerts, data, decisionCurrentCandle, decisionMode, drawingProjectionTick, lockedCursorTime, manualMode, manualInitialRiskDraft, manualDialog, interval, paperOrders, showManualTradeLabels, symbol])
 
   useEffect(() => {
     if (!live) return
@@ -3470,7 +3481,8 @@ function App() {
       trades: session.trades.map((trade) => trade.id === manualPosition.id ? { ...trade, [field]: value } : trade),
     }))
   }
-  useManualPracticeKeys(Boolean(manualActiveSession) || manualLoading || manualReplaying, {
+  // The confirmation card owns 1/2/3 while it is visible.
+  useManualPracticeKeys((Boolean(manualActiveSession) || manualLoading || manualReplaying) && !(manualDialog?.type === 'open' && manualRisk), {
     blocked: Boolean(manualDialog) || Boolean(manualInitialRiskDraft) || manualPicking || (!manualActiveSession && !manualReplaying),
     advance: manualReplaying ? advanceManualReplay : advanceManual,
     key2: () => {
@@ -3614,7 +3626,7 @@ function App() {
         cancelledOrders: session.cancelledOrders?.map(order => {
           if (order.id !== item.cancelledOrder!.id) return order
           const changed = context !== order.background || counterEvidence !== (order.unsupportedReasons ?? '') || JSON.stringify(cleaned) !== JSON.stringify(order.reasons)
-          return changed ? { ...order, background: context, reasons: cleaned, unsupportedReasons: counterEvidence, updatedAt: savedAt, reasonTimes: recordManualReasonTimes(order.reasonTimes, savedAt) } : order
+          return changed ? { ...order, background: context, reasons: cleaned, unsupportedReasons: counterEvidence, updatedAt: savedAt, reasonTimes: recordManualReasonTimes(order.reasonTimes, savedAt, !order.background && order.reasons.length === 0 && !order.unsupportedReasons) } : order
         }),
       }
       if (!item.trade) return session
@@ -3763,24 +3775,24 @@ function App() {
             </div>}
             <ChartSurface
               ref={chartRef} data={data} symbol={symbol} interval={interval} chartType={chartType} theme={theme}
-              threePushMinuteSource={threePushMinuteSource}
+              getThreePushMinuteSource={getThreePushMinuteSource}
               futureTradingTimes={manualMode ? manualFutureTimes : undefined}
               hiddenTailTimes={manualReplaying ? manualReplayTail : undefined}
               indicators={visibleIndicators} priceScaleAuto={apprenticeMode || priceScaleAuto} priceScaleLog={priceScaleLog}
               priceScalePercent={priceScalePercent} priceScaleInverted={priceScaleInverted}
-              visibleTradeLayerSourceIds={manualMode || fullReviewSession || apprenticeMode ? [] : decisionOverviewMode ? decisionOverviewSourceIds : activeDecisionCandidate?.shapePracticeId ? decisionContextSourceIds : decisionDayMode ? decisionDayTradeSourceIds : decisionMode ? [] : visibleTradeLayerSourceIds}
-              visibleResearchSignalSourceIds={apprenticeMode || decisionMode || decisionOverviewMode ? [] : visibleResearchSignalSourceIds}
+              visibleTradeLayerSourceIds={manualMode || fullReviewSession || apprenticeMode ? EMPTY_CHART_LAYERS : decisionOverviewMode ? decisionOverviewSourceIds : activeDecisionCandidate?.shapePracticeId ? decisionContextSourceIds : decisionDayMode ? decisionDayTradeSourceIds : decisionMode ? EMPTY_CHART_LAYERS : visibleTradeLayerSourceIds}
+              visibleResearchSignalSourceIds={apprenticeMode || decisionMode || decisionOverviewMode ? EMPTY_CHART_LAYERS : visibleResearchSignalSourceIds}
               showAllResearchReviews={apprenticeMode ? false : showAllResearchReviews}
-              exerciseSignalMarkers={apprenticeMode || decisionOverviewMode ? [] : shapeExerciseMarkers}
+              exerciseSignalMarkers={apprenticeMode || decisionOverviewMode ? EMPTY_CHART_LAYERS : shapeExerciseMarkers}
               apprenticeActionMarkers={apprenticeActionMarkers}
               apprenticeOnly={apprenticeMode}
               apprenticeFocusRange={apprenticeFocusRange}
-              decisionSignalSourceIds={manualMode || fullReviewSession || apprenticeMode ? [] : decisionOverviewMode ? decisionOverviewSourceIds : decisionSignalSourceIds}
+              decisionSignalSourceIds={manualMode || fullReviewSession || apprenticeMode ? EMPTY_CHART_LAYERS : decisionOverviewMode ? decisionOverviewSourceIds : decisionSignalSourceIds}
               // Keep every signal and system execution that has already been
               // revealed. Collision handling must move the interactive labels;
               // it must never erase earlier replay context.
               decisionSignalAfterTime={null}
-              visibleRangeLayerSourceIds={manualMode || apprenticeMode || decisionOverviewMode ? [] : fullReviewSession ? fullReviewSourceIds : decisionMode ? [] : visibleRangeLayerSourceIds}
+              visibleRangeLayerSourceIds={manualMode || apprenticeMode || decisionOverviewMode ? EMPTY_CHART_LAYERS : fullReviewSession ? fullReviewSourceIds : decisionMode ? EMPTY_CHART_LAYERS : visibleRangeLayerSourceIds}
               suppressedRangeObjectIds={suppressedRangeObjectIds}
               selectedRangeObjectId={activeSelectedReplayRangeId}
               onSelectRangeObject={(id) => {
@@ -3922,8 +3934,9 @@ function App() {
               hideLevels={manualDialog?.type === 'note' || Boolean(manualInitialRiskDraft) || Boolean(manualActiveSession && ((manualDialog?.type === 'open' && manualRisk) || (manualPosition && manualPosition.stopLoss !== null && manualPosition.takeProfit !== null)))}
               toX={(time) => chartRef.current?.timeToCoordinate(time) ?? null}
               toY={(price) => chartRef.current?.priceToCoordinate(price) ?? null}
+              tradeLabelViewport={contextOverlayPositions.tradeLabelViewport}
               onOpenBar={openManualBarReason}
-              barRange={(barTime) => { for (let i = data.length - 1; i >= 0; i -= 1) { if (data[i].time === barTime) return { high: data[i].high, low: data[i].low }; if (data[i].time < barTime) break } return null }}
+              barRange={(barTime) => { const candle = data[lowerBound(data, barTime)]; return candle?.time === barTime ? candle : null }}
             />}
             {manualActiveSession && manualPicking && manualCurrentBarTime !== null && <ManualBarPicker
               interval={interval}
@@ -4596,7 +4609,6 @@ function App() {
       />}
       {manualDialog?.type === 'open' && manualRisk && <OpenTradeDialog
         persistenceId={`${manualSession?.id}:open:${manualDialog.price}:${manualDialog.side}`}
-        withoutReasons={Boolean(manualActiveSession?.topic)}
         side={manualDialog.side}
         price={manualRisk.entryPrice}
         orderKind={manualOpenOrderKind}
@@ -4615,6 +4627,7 @@ function App() {
           setManualRisk(null)
           if (!manualActiveSession || !manualLastMinute || manualPosition || manualActiveSession.pendingOrder) return
           const savedAt = clockNow()
+          const reasonTimes = background || reasons.length || unsupportedReasons ? recordManualReasonTimes(undefined, savedAt, true) : undefined
           const tradeId = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now()}`
           if (kind) {
             updateManualSession(manualActiveSession.id, (session) => ({
@@ -4625,7 +4638,7 @@ function App() {
                 initialRisk: { entryPrice: risk.entryPrice, stopLoss: risk.stopLoss, takeProfit: risk.takeProfit },
                 stopLoss: risk.stopLoss, takeProfit: risk.takeProfit, quantity: risk.quantity,
                 background, reasons, unsupportedReasons, createdTime: manualLastMinute.time, interval,
-                reasonTimes: recordManualReasonTimes(undefined, savedAt, true),
+                reasonTimes,
               },
             }))
             notify(`已挂${dialog.side === 'long' ? '多' : '空'}单${kind === 'stop' ? '（追单）' : '（挂单）'} @ ${risk.entryPrice.toFixed(2)}，价格触到后成交`)
@@ -4639,7 +4652,7 @@ function App() {
               initialRisk: { entryPrice: risk.entryPrice, stopLoss: risk.stopLoss, takeProfit: risk.takeProfit },
                 stopLoss: risk.stopLoss, takeProfit: risk.takeProfit, quantity: risk.quantity,
               exitTime: null, exitPrice: null, exitKind: null, background, reasons, unsupportedReasons, exitReasons: [],
-              reasonTimes: recordManualReasonTimes(undefined, savedAt, true),
+              reasonTimes,
             }],
           }))
         }}
@@ -4681,10 +4694,8 @@ function App() {
         title={manualDialog.item.kind === 'entry' ? '编辑做单理由' : manualDialog.item.kind === 'exit' ? '编辑平仓理由' : manualDialog.item.kind === 'cancelled-order' ? '编辑已取消挂单理由' : manualDialog.item.kind === 'should-trade' ? '编辑应该开单理由' : '编辑未开单理由'}
         subtitle={manualDialog.item.title}
         initial={manualDialog.item.reasons}
-        required={manualDialog.item.kind === 'entry' || manualDialog.item.kind === 'cancelled-order'}
         unsupportedReasons={manualDialog.item.kind === 'entry' || manualDialog.item.kind === 'cancelled-order' ? { initial: manualDialog.item.unsupportedReasons ?? '' } : null}
         background={manualDialog.item.background !== null ? { initial: manualDialog.item.background } : null}
-        allowClear={manualDialog.item.kind === 'no-trade' || manualDialog.item.kind === 'should-trade'}
         onCancel={() => setManualDialog(null)}
         onSave={(reasons, background, unsupportedReasons) => { const item = manualDialog.item; setManualDialog(null); saveManualEdit(item, reasons, background, unsupportedReasons) }}
       ><ManualReasonTimesDisplay times={manualItemReasonTimes(manualDialog.item)} /></ReasonEditor>}

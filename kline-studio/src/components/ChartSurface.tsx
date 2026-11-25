@@ -62,7 +62,7 @@ import {
 } from '../lib/researchSignalRegistry'
 import { hasReplayRangeDataset, shouldRenderReplayRangeSpec, toReplayRangeSpecs, type ReplayRangeSpec } from '../lib/replayRangeRegistry'
 import { extractReasonCandleIndexes, resolveTradeCandleReferences } from '../lib/tradeCandleReferences'
-import { labelLayoutObstacle, tradeEndpointLabelLayout, type TradeLabelObstacle } from '../lib/tradeEndpointLabelLayout'
+import { labelLayoutObstacle, tradeEndpointLabelLayout, type TradeLabelObstacle, type TradeLabelViewport } from '../lib/tradeEndpointLabelLayout'
 import { chartMarkersForVisibility } from '../lib/chartMarkerVisibility'
 import type { ApprenticeActionMarker } from './AlSwingApprenticePanel'
 
@@ -87,6 +87,7 @@ export interface ChartSurfaceHandle {
   setVisibleLogicalRange: (range: { from: number; to: number }) => void
   fitContent: () => void
   plotSize: () => { width: number; height: number } | null
+  getTradeLabelViewport: () => TradeLabelViewport | null
   showDuration: (seconds: number | null) => void
   showTimeRange: (from: number, to: number) => void
   zoomToFraction: (from: number, to: number) => void
@@ -116,7 +117,7 @@ export interface ChartSurfaceProps {
   /** Candle times hidden after a replay point: kept as empty slots so the time axis (and the layout) does not move. */
   hiddenTailTimes?: readonly number[]
   indicators: IndicatorSettings
-  threePushMinuteSource?: ThreePushMinuteSource
+  getThreePushMinuteSource?: () => ThreePushMinuteSource | undefined
   priceScaleAuto: boolean
   priceScaleLog: boolean
   priceScalePercent: boolean
@@ -149,6 +150,8 @@ export interface ChartSurfaceProps {
 
 interface SeriesState {
   main: any
+  data: Candle[]
+  minuteSource?: ThreePushMinuteSource
   volume?: any
   volumeAverage?: any
   ma?: any
@@ -170,6 +173,41 @@ interface TradeConnectionSegment extends ReplayTradeConnectionSpec {
   y1: number
   x2: number
   y2: number
+}
+
+function visibleCandleLabelObstacles(
+  chart: IChartApi, series: SeriesState, data: readonly Candle[], width: number, height: number,
+): TradeLabelObstacle[] {
+  const scale = chart.timeScale()
+  const range = scale.getVisibleLogicalRange()
+  if (!range || width <= 0 || height <= 0) return []
+  const obstacles: TradeLabelObstacle[] = series.volume ? [{ left: 0, right: width, top: height * 0.7, bottom: height }] : []
+  const spacing = Number(scale.options().barSpacing)
+  const halfWidth = Math.max(3, Number.isFinite(spacing) ? spacing / 2 + 1 : 5)
+  const first = Math.max(0, Math.floor(range.from) - 2)
+  const last = Math.min(data.length - 1, Math.ceil(range.to) + 2)
+  let previousColumn: number | null = null
+  for (let index = first; index <= last; index += 1) {
+    const candle = data[index]
+    const x = scale.timeToCoordinate(candle.time as UTCTimestamp)
+    const highY: number | null = series.main.priceToCoordinate(candle.high)
+    const lowY: number | null = series.main.priceToCoordinate(candle.low)
+    if (x === null || highY === null || lowY === null || ![x, highY, lowY].every(Number.isFinite)) continue
+    const bounds = { left: x - halfWidth, right: x + halfWidth, top: Math.min(highY, lowY) - 3, bottom: Math.max(highY, lowY) + 3 }
+    if (bounds.right < 0 || bounds.left > width || bounds.bottom < 0 || bounds.top > height) continue
+    // Merge close candles so zooming out cannot produce thousands of candidate positions.
+    const column = Math.floor(x / 5)
+    if (column === previousColumn) {
+      const previous = obstacles[obstacles.length - 1]
+      previous.right = bounds.right
+      previous.top = Math.min(previous.top, bounds.top)
+      previous.bottom = Math.max(previous.bottom, bounds.bottom)
+    } else {
+      previousColumn = column
+      obstacles.push(bounds)
+    }
+  }
+  return obstacles
 }
 
 function sameTradeLabelObstacles(left: readonly TradeLabelObstacle[], right: readonly TradeLabelObstacle[]) {
@@ -242,6 +280,7 @@ interface CachedViewportRange {
 }
 
 const viewportRangeCache = new Map<string, CachedViewportRange>()
+const EMPTY_CHART_ITEMS: readonly never[] = []
 
 function viewportRangeCacheKey(symbol: SymbolId, interval: IntervalId) {
   return `${symbol}:${interval}`
@@ -520,9 +559,9 @@ function apprenticeActionSeriesMarkers(markers: readonly ApprenticeActionMarker[
 
 export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(function ChartSurface(
   {
-    data, symbol, interval, chartType, theme, blackBarTimes, futureTradingTimes, hiddenTailTimes, indicators, threePushMinuteSource, priceScaleAuto, priceScaleLog, priceScalePercent, priceScaleInverted,
-    visibleTradeLayerSourceIds = [], visibleResearchSignalSourceIds = [], showAllResearchReviews = true, exerciseSignalMarkers = [], apprenticeActionMarkers = [], apprenticeOnly = false, apprenticeFocusRange = null, decisionSignalSourceIds = [], decisionSignalAfterTime = null,
-    visibleRangeLayerSourceIds = [], suppressedRangeObjectIds = [], selectedRangeObjectId = null, onSelectRangeObject,
+    data, symbol, interval, chartType, theme, blackBarTimes, futureTradingTimes, hiddenTailTimes, indicators, getThreePushMinuteSource, priceScaleAuto, priceScaleLog, priceScalePercent, priceScaleInverted,
+    visibleTradeLayerSourceIds = EMPTY_CHART_ITEMS, visibleResearchSignalSourceIds = EMPTY_CHART_ITEMS, showAllResearchReviews = true, exerciseSignalMarkers = EMPTY_CHART_ITEMS, apprenticeActionMarkers = EMPTY_CHART_ITEMS, apprenticeOnly = false, apprenticeFocusRange = null, decisionSignalSourceIds = EMPTY_CHART_ITEMS, decisionSignalAfterTime = null,
+    visibleRangeLayerSourceIds = EMPTY_CHART_ITEMS, suppressedRangeObjectIds = EMPTY_CHART_ITEMS, selectedRangeObjectId = null, onSelectRangeObject,
     followLatest = false, focusLatestKey = 0, focusHistoryBars = 110, suppressAutoFocus = false, centerLatestByDefault = false, markersHidden = false, showFilledGaps = false, onHover, onPriceScaleStateChange, onViewportChange,
   },
   forwardedRef,
@@ -536,13 +575,11 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
     seriesRef.current?.smc?.setShowFilledGaps(showFilledGaps)
   }, [showFilledGaps])
   const dataRef = useRef(data)
+  const threePushMinuteSource = getThreePushMinuteSource?.()
   const threePushMinuteSourceRef = useRef(threePushMinuteSource)
   useEffect(() => {
     threePushMinuteSourceRef.current = threePushMinuteSource
-    seriesRef.current?.threePush?.setData(data, threePushMinuteSource)
-    seriesRef.current?.abcd?.setData(data, threePushMinuteSource)
-    seriesRef.current?.mm?.setData(data, threePushMinuteSource)
-  }, [data, threePushMinuteSource])
+  }, [threePushMinuteSource])
   const savedViewRef = useRef(loadChartView(symbol, interval))
   const hydrationViewRef = useRef(loadChartView(symbol, interval))
   const savedViewKeyRef = useRef(`${symbol}:${interval}`)
@@ -666,31 +703,9 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
     const revealedThrough = dataRef.current.at(-1)?.time
     const specs = toReplayTradeConnectionSpecs(symbolRef.current, intervalRef.current, visibleTradeLayerSourceIdsRef.current, revealedThrough)
     const timeScale = chart.timeScale()
-    const nextLabelObstacles: TradeLabelObstacle[] = []
-    const visibleLogicalRange = timeScale.getVisibleLogicalRange()
-    if (activeTradeRef.current && visibleLogicalRange && viewportWidth > 0 && viewportHeight > 0) {
-      const firstIndex = Math.max(0, Math.floor(visibleLogicalRange.from) - 2)
-      const lastIndex = Math.min(dataRef.current.length - 1, Math.ceil(visibleLogicalRange.to) + 2)
-      const barSpacing = Number(timeScale.options().barSpacing)
-      const halfCandleWidth = Math.max(3, Math.min(12, Number.isFinite(barSpacing) ? barSpacing * 0.46 : 5))
-      if (series.volume) {
-        nextLabelObstacles.push({ left: 0, right: viewportWidth, top: viewportHeight * 0.7, bottom: viewportHeight })
-      }
-      for (let index = firstIndex; index <= lastIndex; index += 1) {
-        const candle = dataRef.current[index]
-        if (!candle) continue
-        const x = timeScale.timeToCoordinate(candle.time as UTCTimestamp)
-        const highY = series.main.priceToCoordinate(candle.high)
-        const lowY = series.main.priceToCoordinate(candle.low)
-        if (typeof x !== 'number' || !Number.isFinite(x) || typeof highY !== 'number' || !Number.isFinite(highY) || typeof lowY !== 'number' || !Number.isFinite(lowY)) continue
-        const top = Math.min(highY, lowY) - 3
-        const bottom = Math.max(highY, lowY) + 3
-        if (x + halfCandleWidth < 0 || x - halfCandleWidth > viewportWidth) continue
-        if (bottom >= 0 && top <= viewportHeight) {
-          nextLabelObstacles.push({ left: x - halfCandleWidth, right: x + halfCandleWidth, top, bottom })
-        }
-      }
-    }
+    const nextLabelObstacles = activeTradeRef.current
+      ? visibleCandleLabelObstacles(chart, series, series.data, viewportWidth, viewportHeight)
+      : []
     setTradeLabelObstacles((previous) => sameTradeLabelObstacles(previous, nextLabelObstacles) ? previous : nextLabelObstacles)
     const nextSegments: TradeConnectionSegment[] = []
     for (const spec of specs) {
@@ -1001,6 +1016,17 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
       if (!chart || !container) return null
       return { width: chart.timeScale().width(), height: Math.max(0, container.clientHeight - chart.timeScale().height()) }
     },
+    getTradeLabelViewport: () => {
+      const chart = chartRef.current
+      const series = seriesRef.current
+      const container = containerRef.current
+      if (!chart || !series || !container) return null
+      const scale = chart.timeScale()
+      const width = scale.width()
+      const height = container.clientHeight - scale.height()
+      if (width <= 0 || height <= 0) return null
+      return { width, height, candleObstacles: visibleCandleLabelObstacles(chart, series, series.data, width, height) }
+    },
     fitContent: () => { savedViewRef.current = null; hydrationViewRef.current = null; chartRef.current?.timeScale().fitContent() },
     showDuration: (seconds) => {
       savedViewRef.current = null; hydrationViewRef.current = null
@@ -1271,7 +1297,7 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
     }
 
     memoizeSeriesData(mainSeries)
-    const series: SeriesState = { main: mainSeries }
+    const series: SeriesState = { main: mainSeries, data: dataRef.current, minuteSource: threePushMinuteSourceRef.current }
     if (indicators.volume) {
       series.volume = chart.addSeries(HistogramSeries, { priceScaleId: 'volume', priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false })
       chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.77, bottom: 0 }, visible: false })
@@ -1881,16 +1907,21 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
     // from the actual trade being entered.
     const focusReady = shouldFocusLatest && dataChanged && data.length > 0
     const wasAtRealtime = isRealtimeScrollPosition(timeScale.scrollPosition())
-    if (dataChanged) {
+    const needsDataUpdate = series.data !== data
+    if (needsDataUpdate) {
       blackBarsAppliedRef.current = blackBarTimesRef.current
       if (hydrationViewRef.current) savedViewRef.current = hydrationViewRef.current
       updateSeries(series, data, chartType, indicators, { times: new Set(blackBarTimesRef.current), border: blackBorderRef.current }, hiddenTailRef.current)
       series.smc?.setData(data)
-      series.threePush?.setData(data, threePushMinuteSourceRef.current)
-      series.abcd?.setData(data, threePushMinuteSourceRef.current)
-      series.mm?.setData(data, threePushMinuteSourceRef.current)
       series.autoTrend?.setData(data)
       series.barCount?.setData(data)
+    }
+    if (needsDataUpdate || series.minuteSource !== threePushMinuteSource) {
+      series.threePush?.setData(data, threePushMinuteSource)
+      series.abcd?.setData(data, threePushMinuteSource)
+      series.mm?.setData(data, threePushMinuteSource)
+      series.data = data
+      series.minuteSource = threePushMinuteSource
     }
     const restoredViewport = restoringViewRef.current || restoreVisibleViewport()
     const revealedMarkers = visibleTradeMarkers(symbol, interval, data, visibleTradeLayerSourceIds, activeTradeRef.current, tradeReferenceMarkers, decisionSignalSourceIds, decisionSignalAfterTime, markersHidden, visibleResearchSignalSourceIds, showAllResearchReviews, apprenticeActionMarkers, apprenticeOnly)
@@ -1912,6 +1943,7 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
     // center. Revealing the next candle inside the same trade must preserve
     // the user's horizontal and vertical chart placement.
     const viewportAction = viewportActionAfterDataUpdate({
+      dataChanged,
       focusReady,
       hasVisibleRange: Boolean(visibleRange),
       followLatest: followLatestRef.current,
@@ -1966,7 +1998,7 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
     // coordinates. An unchanged visible range does not fire a scale event,
     // so explicitly reproject once the new chart data has been painted.
     if (dataChanged) requestViewportProjectionSync()
-  }, [apprenticeActionMarkers, apprenticeFocusRange, apprenticeOnly, chartType, data, decisionSignalAfterTime, decisionSignalSourceIds, focusLatestKey, focusHistoryBars, indicators, interval, markersHidden, requestSignalRangeSync, requestTradeConnectionSync, requestViewportProjectionSync, restoreVisibleViewport, suppressAutoFocus, suppressedRangeObjectIds, symbol, tradeReferenceMarkers, visibleRangeLayerSourceIds, visibleResearchSignalSourceIds, visibleTradeLayerSourceIds, showAllResearchReviews])
+  }, [apprenticeActionMarkers, apprenticeFocusRange, apprenticeOnly, chartType, data, decisionSignalAfterTime, decisionSignalSourceIds, focusLatestKey, focusHistoryBars, indicators, interval, markersHidden, requestSignalRangeSync, requestTradeConnectionSync, requestViewportProjectionSync, restoreVisibleViewport, suppressAutoFocus, suppressedRangeObjectIds, symbol, threePushMinuteSource, tradeReferenceMarkers, visibleRangeLayerSourceIds, visibleResearchSignalSourceIds, visibleTradeLayerSourceIds, showAllResearchReviews])
 
   useEffect(() => {
     const series = seriesRef.current?.main
