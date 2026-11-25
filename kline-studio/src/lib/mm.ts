@@ -171,24 +171,30 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
       stack: [] as Candidate[],
       running: [] as Running[],
       pending: [] as Pending[],
+      /** Broken highs whose breakout bar was too weak: one of the next bars may still be the breakout bar. */
+      retry: [] as { c: Candidate, until: number }[],
+      /** Breakouts without follow-through, watched for price closing back inside (a failed breakout). */
+      watch: [] as { pattern: MmPattern, limit: number }[],
     }
   })
+  /** The broken high each MM was measured from, so a failed breakout can hand its range on to the new lows. */
+  const origin = new Map<MmPattern, Candidate>()
   type Side = typeof sides[number]
   const point = (side: Side, index: number, value: number): MmPoint => ({ index, time: candles[index].time, price: side.sign * value })
 
   /** A close beyond `c` at bar i: an MM when the swing is big enough and the breakout bar is a measuring-gap bar. */
-  const measure = (side: Side, c: Candidate, i: number) => {
-    if (i - c.index < 2) return
+  const measure = (side: Side, c: Candidate, i: number): 'ok' | 'small' | 'bar' => {
+    if (i - c.index < 2) return 'small'
     let li = side.lowest(c.base + 1, i - 1)
     const unit = atr[c.index]
     // The same range's bottom on the other side of H (a double bottom): measure from the lower of the two.
     if (c.leftLow < side.low(li) && side.low(li) - c.leftLow <= options.doubleBottomAtr * unit) li = c.leftLowIndex
     const lValue = side.low(li)
     const prominence = Math.min(c.price - lValue, c.price - c.leftLow) / unit
-    if (prominence < options.minLegAtr) return
+    if (prominence < options.minLegAtr) return 'small'
     const bar = candles[i], range = bar.high - bar.low
     const closeAt = range > 0 ? (side.close(i) - side.low(i)) / range : 0
-    if (range < options.minBreakoutRangeAtr * atr[i] || Math.abs(bar.close - bar.open) < options.minBreakoutBody * range || closeAt < options.minBreakoutClose) return
+    if (range < options.minBreakoutRangeAtr * atr[i] || Math.abs(bar.close - bar.open) < options.minBreakoutBody * range || closeAt < options.minBreakoutClose) return 'bar'
     const h = side.high(i)
     const bodyH = side.bodyHigh(c.index), bodyL = side.bodyLow(li)
     const target = c.price + (c.price - lValue), bodyTarget = bodyH + (bodyH - bodyL)
@@ -199,6 +205,7 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
       extreme: point(side, i, h), status: 'pending', endIndex: -1, bodyReachedIndex: -1, atr: unit, prominence, kind: 'swing',
     }
     patterns.push(pattern)
+    origin.set(pattern, c)
     const limit = i + options.maxDurationMultiple * Math.max(1, i - li)
     // The breakout bar itself may already reach the target.
     const reachedOnBreakout = h >= target - options.reachAtr * unit
@@ -208,6 +215,21 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
       pattern.confirmedIndex = i
       if (reachedOnBreakout) { pattern.status = 'reached'; pattern.endIndex = i }
       else { pattern.status = 'live'; side.running.push({ pattern, limit }) }
+    }
+    return 'ok'
+  }
+
+  /**
+   * A failed breakout (price closes back inside the broken high) means the range goes on: the new lows made by the
+   * breakout take over the range's start, as a wick that pokes through and closes back does (see `overshootAtr`).
+   */
+  const handOn = (side: Side, pattern: MmPattern) => {
+    const c = origin.get(pattern)
+    if (!c) return
+    for (const s of side.stack) {
+      // Only lows just past the broken one (an overshoot, not a new leg).
+      if (s.index < pattern.breakoutIndex || s.base <= c.base || s.price - c.price > 1.5 * options.overshootAtr * atr[c.index]) continue
+      s.base = c.base; s.leftLow = c.leftLow; s.leftLowIndex = c.leftLowIndex
     }
   }
 
@@ -220,9 +242,13 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
         pattern.confirmedIndex = i
         if (q.reachedOnBreakout) { pattern.status = 'reached'; pattern.endIndex = pattern.breakoutIndex }
         else { pattern.status = 'live'; side.running.push({ pattern, limit: q.limit }) }
-      } else dropped.add(pattern)
+      } else { dropped.add(pattern); side.watch.push({ pattern, limit: q.limit }) }
     }
     side.pending = []
+    side.watch = side.watch.filter(({ pattern, limit }) => {
+      if (side.close(i) <= side.sign * pattern.h.price) { handOn(side, pattern); return false }
+      return i < limit && side.low(i) >= side.sign * pattern.l.price
+    })
     // Running MMs: reached, gap filled, L broken or expired.
     side.running = side.running.filter(({ pattern, limit }) => {
       const t = side.sign * pattern.target, hp = side.sign * pattern.h.price, lp = side.sign * pattern.l.price
@@ -235,7 +261,15 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
       else if (i >= limit) status = 'expired'
       if (!status) return true
       pattern.status = status; pattern.endIndex = i
+      if (status === 'filled') handOn(side, pattern)
       return false
+    })
+    // A breakout that took a few bars: a weak first bar, then a bar closing further on that is a real breakout bar.
+    side.retry = side.retry.filter(({ c, until }) => {
+      if (i > until) return false
+      if (side.close(i) <= c.price) return false
+      if (side.close(i) <= side.close(i - 1)) return true
+      return measure(side, c, i) === 'bar'
     })
     // Highs this bar goes above: broken when it closes beyond them, otherwise just replaced by this higher bar.
     const { stack } = side
@@ -247,7 +281,7 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
     const rejected = range > 0 && (h - side.close(i)) / range >= 0.5
     while (stack.length && stack[stack.length - 1].price < h) {
       const c = stack.pop()!
-      if (reach > c.price) measure(side, c, i)
+      if (reach > c.price) { if (measure(side, c, i) === 'bar') side.retry.push({ c, until: i + 2 }) }
       // A wick just above a real top, closing back inside: a failed breakout. This bar is the new top, but the range
       // (where L is looked for) still starts at the old one.
       else if (rejected && h - c.price <= options.overshootAtr * atr[c.index] && c.price - c.leftLow >= options.minLegAtr * atr[c.index]) failed = c

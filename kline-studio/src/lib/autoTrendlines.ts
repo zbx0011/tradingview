@@ -83,13 +83,24 @@ function atr(candles: readonly Candle[], period: number): Float64Array {
   return result
 }
 
-/** Pine ta.pivothigh / ta.pivotlow: the extreme of `left` bars before and `right` bars after, known `right` bars later. */
+/**
+ * Pine ta.pivothigh / ta.pivotlow: the extreme of `left` bars before and `right` bars after, known `right` bars later.
+ * A pause in the tape (session break, weekend) cuts the left side: the bars before it are another session's prices and
+ * are not compared, so the first highs and lows after a break can be pivots too.
+ */
 function pivots(candles: readonly Candle[], left: number, right: number, high: boolean, from: number): Pivot[] {
   const result: Pivot[] = []
+  const diffs: number[] = []
+  for (let i = 1; i < Math.min(candles.length, 201); i += 1) diffs.push(candles[i].time - candles[i - 1].time)
+  diffs.sort((p, q) => p - q)
+  const gap = Math.max(1.5 * (diffs[Math.floor(diffs.length / 2)] ?? 0), 1800)
   for (let i = Math.max(left, from); i < candles.length - right; i += 1) {
     const value = high ? candles[i].high : candles[i].low
     let ok = true
-    for (let k = i - left; k < i && ok; k += 1) ok = high ? candles[k].high <= value : candles[k].low >= value
+    for (let k = i - 1; k >= i - left && ok; k -= 1) {
+      if (candles[k + 1].time - candles[k].time > gap) break
+      ok = high ? candles[k].high <= value : candles[k].low >= value
+    }
     for (let k = i + 1; k <= i + right && ok; k += 1) ok = high ? candles[k].high < value : candles[k].low > value
     if (ok) result.push({ pos: i, price: value })
   }
@@ -277,10 +288,11 @@ export function computeAutoTrendDetector(allCandles: readonly Candle[], partial:
 }
 
 /**
- * Hand-drawn style lines: each swing high (low) joined to the next few swing highs (lows), whatever the slope or height.
- * Two points only, so these start dashed; the overlay drops any whose anchors are crossed by a wick in between.
+ * Hand-drawn style lines: each swing high (low) joined to every later swing high (low) that it can "see" -
+ * whatever the slope, height or distance - as long as no wick in between crosses the line (the two anchors may not overshoot).
+ * Two points only, so these start dashed; the overlay promotes them once a third touch appears.
  */
-export function computePivotPairLines(allCandles: readonly Candle[], left = 5, right = 5, laterPerAnchor = 3, analysisBars = 3000, barsToBreakout = 2): AutoTrendline[] {
+export function computePivotPairLines(allCandles: readonly Candle[], left = 5, right = 5, maxSpan = 600, analysisBars = 3000, barsToBreakout = 2): AutoTrendline[] {
   const { offset, bars: candles, oldest } = tail(allCandles, analysisBars)
   const last = candles.length - 1
   if (last < left + right + 2) return []
@@ -288,10 +300,21 @@ export function computePivotPairLines(allCandles: readonly Candle[], left = 5, r
   for (const high of [true, false]) {
     const list = pivots(candles, left, right, high, oldest)
     for (let i = 0; i < list.length; i += 1) {
-      for (let j = i + 1; j <= Math.min(list.length - 1, i + laterPerAnchor); j += 1) {
-        const a = list[i], b = list[j]
+      const a = list[i]
+      // A resistance line a -> b clears every high between iff its slope is at least the steepest slope from a to those highs
+      // (support: at most the shallowest slope to the lows). `bound` is that running limit.
+      let bound = high ? -Infinity : Infinity
+      let k = a.pos + 1
+      for (let j = i + 1; j < list.length; j += 1) {
+        const b = list[j]
+        if (b.pos - a.pos > maxSpan) break
+        for (; k < b.pos; k += 1) {
+          const slopeToBar = ((high ? candles[k].high : candles[k].low) - a.price) / (k - a.pos)
+          bound = high ? Math.max(bound, slopeToBar) : Math.min(bound, slopeToBar)
+        }
         if (b.pos - a.pos < 3) continue
         const slope = (b.price - a.price) / (b.pos - a.pos)
+        if (high ? slope < bound - 1e-12 : slope > bound + 1e-12) continue
         const broken = findBreakout(candles, !high, a.pos, a.price, b.pos, b.price, barsToBreakout)
         const endX = broken >= 0 ? broken : last + 1
         lines.push({

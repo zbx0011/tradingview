@@ -15,21 +15,67 @@
       #badge b { font-weight: 600; }
       #message { position: absolute; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(255, 255, 255, .92); color: #1b2230; font-size: 15px; text-align: center; white-space: pre-line; }
       #message[hidden] { display: none; }
-      #side { flex: 0 0 196px; display: flex; flex-direction: column; gap: 6px; padding: 6px 8px calc(8px + env(safe-area-inset-bottom)) 8px; padding-right: calc(8px + env(safe-area-inset-right)); }
+      #side { flex: 0 0 212px; display: flex; flex-direction: column; gap: 5px; padding: 6px 8px calc(8px + env(safe-area-inset-bottom)) 8px; padding-right: calc(8px + env(safe-area-inset-right)); }
       #intervals { display: flex; gap: 4px; }
-      #intervals button { flex: 1; height: 34px; padding: 0; white-space: nowrap; border: 1px solid #2c3442; border-radius: 8px; background: #1a202b; color: #aeb7c6; font-size: 14px; }
+      #intervals button { flex: 1; height: 30px; padding: 0; white-space: nowrap; border: 1px solid #2c3442; border-radius: 8px; background: #1a202b; color: #aeb7c6; font-size: 14px; }
       #intervals button.on { background: #2f6bff; border-color: #2f6bff; color: #fff; font-weight: 600; }
-      #new-day { height: 34px; border: 1px solid #2c3442; border-radius: 8px; background: #1a202b; color: #dfe5ee; font-size: 14px; }
-      #new-day.confirm { background: #b3261e; border-color: #b3261e; color: #fff; }
-      #next { flex: 1 1 auto; min-height: 64px; border: 0; border-radius: 12px; background: #2f6bff; color: #fff; font-size: 20px; font-weight: 700; line-height: 1.3; }
-      #toggles { display: flex; flex-direction: column; gap: 4px; }
+      #day-end { position: absolute; left: 50%; top: 50%; z-index: 5; transform: translate(-50%, -50%); width: min(340px, 86%); max-height: 94%; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 16px; background: rgba(17, 21, 28, .95); box-shadow: 0 6px 24px rgba(0, 0, 0, .35); }
+      #day-end[hidden] { display: none; }
+      #day-end .title { text-align: center; color: #e8ecf3; font-size: 15px; font-weight: 600; }
+      #day-result { text-align: center; color: #cfd6e2; font-size: 13px; line-height: 1.5; }
+      #day-result .big { font-size: 20px; font-weight: 700; }
+      #day-result .trades { max-height: 76px; overflow-y: auto; touch-action: pan-y; margin-top: 4px; text-align: left; color: #aeb7c6; font-size: 12px; }
+      .pos { color: #2fbf71; } .neg { color: #ff5d5d; }
+      #day-end .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+      #day-end .grid button { height: 42px; border: 0; border-radius: 10px; background: #3b4352; color: #fff; font-size: 15px; font-weight: 700; }
+      #day-end #continue-day { background: #1f8f5f; }
+      #day-end #fav-day.on { background: #d4a017; color: #111; }
+      #records { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; padding: 8px 10px; background: #11151c; color: #e8ecf3; }
+      #records[hidden] { display: none; }
+      #records .head { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 700; }
+      #records .head span { flex: 1; }
+      #records .head button { height: 30px; padding: 0 10px; border: 1px solid #2c3442; border-radius: 8px; background: #1a202b; color: #aeb7c6; font-size: 13px; }
+      #records .head button.on { border-color: #d4a017; color: #d4a017; }
+      #records-sum { padding: 6px 0; color: #aeb7c6; font-size: 12.5px; }
+      #records-list { flex: 1; overflow-y: auto; touch-action: pan-y; display: flex; flex-direction: column; gap: 4px; }
+      .rec { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; background: #1a202b; font-size: 13px; }
+      .rec .d { flex: 1; } .rec .n { color: #8f99aa; } .rec .p { min-width: 92px; text-align: right; font-weight: 700; }
+      #trade { display: flex; gap: 5px; }
+      #trade button { flex: 1; height: 40px; border: 0; border-radius: 10px; color: #fff; font-size: 16px; font-weight: 700; }
+      #trade button[hidden] { display: none; }
+      #trade button:disabled { opacity: .35; }
+      #long { background: #1f8f5f; } #short { background: #c0392b; } #flat { background: #d4a017; color: #111 !important; font-size: 15px !important; }
+      #next { flex: 1 1 auto; min-height: 48px; border: 0; border-radius: 12px; background: #2f6bff; color: #fff; font-size: 20px; font-weight: 700; line-height: 1.3; }
+      #tools { display: flex; gap: 4px; }
+      #tools button { flex: 1; height: 30px; padding: 0; border: 1px solid #2c3442; border-radius: 8px; background: #1a202b; color: #aeb7c6; font-size: 13px; font-weight: 600; white-space: nowrap; }
+      #tools button.on { background: #d4a017; border-color: #d4a017; color: #111; }
+      #tools button:disabled { opacity: .35; }
+      #save-dialog { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: #11151c; color: #e8ecf3; }
+      #save-dialog[hidden] { display: none; }
+      #save-dialog .head { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 700; }
+      #save-dialog .head span { flex: 1; }
+      #save-dialog .head button { height: 30px; padding: 0 10px; border: 1px solid #2c3442; border-radius: 8px; background: #1a202b; color: #aeb7c6; font-size: 13px; }
+      #save-info { color: #aeb7c6; font-size: 12.5px; }
+      #save-dialog .row { display: flex; gap: 6px; }
+      #save-note { flex: 1; min-width: 0; resize: none; padding: 6px 8px; border: 1px solid #2c3442; border-radius: 8px; background: #1a202b; color: #e8ecf3; font-size: 14px; font-family: inherit; user-select: text; -webkit-user-select: text; touch-action: auto; }
+      #save-ok { flex: 0 0 72px; border: 0; border-radius: 8px; background: #2f6bff; color: #fff; font-size: 15px; font-weight: 700; }
+      #save-dialog .sub { color: #8f99aa; font-size: 12px; }
+      #saved-list { flex: 1; overflow-y: auto; touch-action: pan-y; display: flex; flex-direction: column; gap: 4px; }
+      .rec .eye { flex: 0 0 auto; height: 26px; padding: 0 8px; border: 1px solid #2c4a6a; border-radius: 6px; background: transparent; color: #7fb4ff; display: flex; align-items: center; }
+      #toast { position: absolute; left: 50%; bottom: 18px; z-index: 8; transform: translateX(-50%); padding: 6px 14px; border-radius: 8px; background: rgba(0,0,0,.8); color: #fff; font-size: 13px; pointer-events: none; }
+      #toast[hidden] { display: none; }
+      .rec .del { flex: 0 0 auto; height: 26px; padding: 0 8px; border: 1px solid #4a2a2a; border-radius: 6px; background: transparent; color: #ff8a8a; font-size: 12px; }
+      #toggles { display: flex; flex-direction: column; gap: 3px; }
       .toggle-row { display: flex; flex-wrap: wrap; gap: 3px; }
-      .toggle-row button { height: 26px; padding: 0 6px; border: 1px solid #2c3442; border-radius: 6px; background: #1a202b; color: #6f7a8c; font-size: 12px; font-weight: 600; }
+      .toggle-row button { height: 23px; padding: 0 5px; border: 1px solid #2c3442; border-radius: 6px; background: #1a202b; color: #6f7a8c; font-size: 11.5px; font-weight: 600; }
       .toggle-row button.master { color: #aeb7c6; }
+      .toggle-row.one-line { flex-wrap: nowrap; }
+      .toggle-row.one-line button { flex: 0 1 auto; min-width: 0; padding: 0 4px; }
       .toggle-row button.on { background: color-mix(in srgb, var(--c) 22%, #1a202b); border-color: var(--c); color: var(--c); }
       #next:active, #next.down { background: #1f4fd0; }
       #next.swipe { background: #b3261e; font-size: 17px; }
-      #next.done { background: #1f8f5f; font-size: 19px; }
+      #next.fav { background: #d4a017; font-size: 17px; }
+      #next.done { background: #2a3140; font-size: 16px; }
       #next small { display: block; margin-top: 2px; font-size: 12px; font-weight: 400; opacity: .85; }
     </style>
   </head>
@@ -39,6 +85,29 @@
         <div id="chart"></div>
         <div id="badge"></div>
         <div id="message">正在载入…</div>
+        <div id="day-end" hidden>
+          <div class="title">本日结束</div>
+          <div id="day-result"></div>
+          <div class="grid">
+            <button type="button" id="fav-day">收藏当天</button>
+            <button type="button" id="all-records">查看所有记录</button>
+            <button type="button" id="random-day">随机选择一天</button>
+            <button type="button" id="continue-day">进入下一天</button>
+          </div>
+        </div>
+        <div id="save-dialog" hidden>
+          <div class="head"><span>保存当前K线</span><button type="button" id="save-close">关闭</button></div>
+          <div id="save-info"></div>
+          <div class="row"><textarea id="save-note" rows="2" placeholder="备注（选填）"></textarea><button type="button" id="save-ok">保存</button></div>
+          <div class="sub">已保存的K线 · 点一条复制文字，点 👁 回放</div>
+          <div id="saved-list"></div>
+        </div>
+        <div id="toast" hidden></div>
+        <div id="records" hidden>
+          <div class="head"><span>所有记录</span><button type="button" id="records-fav">只看收藏</button><button type="button" id="records-close">关闭</button></div>
+          <div id="records-sum"></div>
+          <div id="records-list"></div>
+        </div>
       </div>
       <div id="side">
         <div id="intervals">
@@ -47,7 +116,16 @@
           <button type="button" data-seconds="900">15分</button>
           <button type="button" data-seconds="3600">1小时</button>
         </div>
+        <div id="tools">
+          <button type="button" id="replay">回放K线</button>
+          <button type="button" id="save-bar">保存K线</button>
+        </div>
         <div id="toggles"></div>
+        <div id="trade">
+          <button type="button" id="long">开多</button>
+          <button type="button" id="short">开空</button>
+          <button type="button" id="flat" hidden>平仓</button>
+        </div>
         <button type="button" id="next">下一根<small></small></button>
       </div>
     </div>

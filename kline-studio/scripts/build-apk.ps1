@@ -135,6 +135,16 @@ if ($css -notmatch 'windowFullscreen') {
   [IO.File]::WriteAllText((Resolve-Path $styles), $css, (New-Object Text.UTF8Encoding $false))
 }
 
+# Every build gets a higher versionCode (minutes since 2026-01-01), so it installs as an UPDATE over the old app
+# and keeps its data (same package id + same debug key + higher versionCode). Never uninstall the app before installing.
+$versionCode = [int][math]::Floor(((Get-Date).ToUniversalTime() - [datetime]'2026-01-01').TotalMinutes)
+$versionName = '1.0.' + (Get-Date -Format 'yyyyMMdd-HHmm')
+$gradleFile = 'android\app\build.gradle'
+$gradleText = Get-Content -LiteralPath $gradleFile -Raw
+$gradleText = $gradleText -replace 'versionCode \d+', "versionCode $versionCode" -replace 'versionName "[^"]*"', "versionName `"$versionName`""
+[IO.File]::WriteAllText((Resolve-Path $gradleFile), $gradleText, (New-Object Text.UTF8Encoding $false))
+Write-Host "versionCode $versionCode, versionName $versionName"
+
 Step 'Building the APK with Gradle (the first run downloads a few hundred MB)'
 Push-Location 'android'
 try { Run '.\gradlew.bat' (@('assembleDebug', '--no-daemon') + $gradleProxy) } finally { Pop-Location }

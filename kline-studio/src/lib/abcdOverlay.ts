@@ -31,6 +31,11 @@ export interface AbcdChartOptions {
  * - live: the newest pattern still in play at the last candle — A→B→C, the CD leg so far, a dashed
  *   projection to D and a D line running to the right edge with its price, so D can be prepared for.
  */
+/** A pattern that has just reached D keeps its full line for this many more chart bars before it shrinks to a short one. */
+const KEEP_AFTER_REACH = 5
+/** Bars a settled pattern's D line continues to the right of D, by level (never less than the usual half-width). */
+const SETTLED_BARS_RIGHT: Record<string, number> = { '1m': 3, '5m': 6, '15m': 12, '30m': 20, '1h': 32 }
+
 export function attachAbcdOverlay(chart: IChartApi, series: ISeriesApi<SeriesType>, options: AbcdChartOptions = {}) {
   const levels = options.levels ?? ABCD_TIMEFRAMES.map((t) => t.label)
   const kinds = options.kinds ?? ['leg', 'spike']
@@ -47,6 +52,15 @@ export function attachAbcdOverlay(chart: IChartApi, series: ISeriesApi<SeriesTyp
     return px === null || py === null ? null : { x: px, y: py }
   }
   const dPoint = (p: ChartAbcd): AbcdPoint => ({ index: p.dIndex, time: 0, price: p.d })
+  /** Settled pattern: a short line at D around where the CD leg ended (a few bars either side, however long CD took). */
+  const settledSpan = (p: ChartAbcd): [number, number] | null => {
+    const centre = p.e?.index ?? p.c.index, half = Math.min(6, Math.max(3, (centre - p.c.index) / 2))
+    // Just settled (D reached within the last KEEP_AFTER_REACH bars): the line still runs on to the right edge.
+    const recent = lastData ? lastData.length - 1 - centre < KEEP_AFTER_REACH : false
+    // Otherwise a short line; the bigger the level, the longer it runs on to the right of D.
+    const x0 = x(centre - half), x1 = recent ? 100000 : x(centre + Math.max(half, SETTLED_BARS_RIGHT[p.timeframe] ?? half))
+    return x0 === null || x1 === null ? null : [x0, x1]
+  }
   /**
    * The last vertex of a settled pattern is D itself: the CD leg ended at D (within the near-D tolerance), so it sits on
    * the D line rather than at the leg's raw extreme a few points short of / past it. A running one keeps its real extreme.
@@ -92,13 +106,7 @@ export function attachAbcdOverlay(chart: IChartApi, series: ISeriesApi<SeriesTyp
       // The horizontal D line: from C to the right edge for a live projection, a short line around the CD extreme otherwise.
       const dy = series.priceToCoordinate(pattern.d), c = points[2]
       if (dy === null || !c) continue
-      let line: [number, number] | null = null
-      if (pattern.live) line = [c.x, Number.MAX_SAFE_INTEGER]
-      else {
-        const centre = pattern.e?.index ?? pattern.c.index, half = Math.max(3, (centre - pattern.c.index) / 2)
-        const x0 = x(centre - half), x1 = x(centre + half)
-        if (x0 !== null && x1 !== null) line = [x0, x1]
-      }
+      const line: [number, number] | null = pattern.live ? [c.x, Number.MAX_SAFE_INTEGER] : settledSpan(pattern)
       if (!line) continue
       const distance = distanceToSegment(px, py, { x: line[0], y: dy }, { x: line[1], y: dy })
       if (distance < bestDistance) { bestDistance = distance; best = keyOf(pattern) }
@@ -161,10 +169,7 @@ export function attachAbcdOverlay(chart: IChartApi, series: ISeriesApi<SeriesTyp
         if (dLine === null) continue
         let from: number | null, to: number | null
         if (pattern.live) { from = xy(pattern.c)?.x ?? null; to = width }
-        else {
-          const centre = pattern.e?.index ?? pattern.c.index, half = Math.max(3, (centre - pattern.c.index) / 2)
-          from = x(centre - half); to = x(centre + half)
-        }
+        else { const span = settledSpan(pattern); from = span ? span[0] : null; to = span ? span[1] : null }
         if (from === null || to === null) continue
         context.beginPath(); context.moveTo(from, dLine); context.lineTo(to, dLine); context.stroke()
         continue
@@ -198,10 +203,8 @@ export function attachAbcdOverlay(chart: IChartApi, series: ISeriesApi<SeriesTyp
         }
       } else {
         // Settled at D: a short line at D across the end of the CD leg.
-        const half = Math.max(3, ((pattern.e?.index ?? pattern.c.index) - pattern.c.index) / 2)
-        const centre = pattern.e?.index ?? pattern.c.index
-        const x0 = x(centre - half), x1 = x(centre + half)
-        if (dy !== null && x0 !== null && x1 !== null) { context.beginPath(); context.moveTo(x0, dy); context.lineTo(x1, dy); context.stroke() }
+        const span = settledSpan(pattern)
+        if (dy !== null && span) { context.beginPath(); context.moveTo(span[0], dy); context.lineTo(span[1], dy); context.stroke() }
         if (e) {
           const name = pattern.kind === 'spike' ? '急速转通道 AB=CD' : 'AB=CD'
           const text = hovered ? `${name} ${pattern.timeframe} · D ${format(pattern.d)} · 实体 ${format(pattern.bodyD)}` : `${name} ${pattern.timeframe}`

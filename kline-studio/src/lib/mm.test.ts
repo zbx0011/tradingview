@@ -54,10 +54,12 @@ describe('detectMm', () => {
     expect(isMmLive(p)).toBe(true)
   })
 
-  it('needs a strong breakout bar: a small-bodied bar closing above the high does not count', () => {
+  it('needs a strong breakout bar: a small-bodied bar closing above the high is not the breakout, a strong bar right after it is', () => {
     const candles = walk(base)
     candles[19] = { ...candles[19], open: 110.75, close: 111, high: 112, low: 109.5 }
-    expect(ups(candles)).toHaveLength(0)
+    const found = ups(candles)
+    expect(found.some((p) => p.breakoutIndex === 19)).toBe(false)
+    expect(found.map((p) => p.breakoutIndex)).toEqual([20])
   })
 
   it('measures a range from its top to its bottom, and smaller tops inside it by their own swings', () => {
