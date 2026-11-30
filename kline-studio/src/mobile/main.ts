@@ -10,9 +10,9 @@ import { setAllMmTimeframes, toggleMmTimeframe, visibleMmKinds, visibleMmTimefra
 import { formatBeijingChartTime, formatBeijingTickMark } from '../lib/chartTime'
 import { DEFAULT_INDICATORS, ema as emaLine } from '../lib/indicators'
 import type { Candle } from '../lib/market'
+import { computeSmartMoney } from '../lib/smartMoney'
 import { attachSmartMoneyOverlay } from '../lib/smartMoneyOverlay'
 import { attachEconEventsOverlay, beijingTime, econEventsBetween } from './econEvents'
-import { computeSmartMoney } from '../lib/smartMoney'
 import { attachThreePushOverlay } from '../lib/threePushOverlay'
 import type { ThreePushMinuteSource } from '../lib/threePushProjection'
 import { setAllThreePushTimeframes, toggleThreePushTimeframe, visibleThreePushTimeframes, type ThreePushSettings } from '../lib/threePushSettings'
@@ -46,10 +46,11 @@ const intervalButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(
 const chartEl = $<HTMLDivElement>('chart')
 const chart = createChart(chartEl, {
   autoSize: true,
-  layout: { background: { color: '#ffffff' }, textColor: '#30384a', fontSize: 11, attributionLogo: false },
-  grid: { vertLines: { color: '#f0f2f6' }, horzLines: { color: '#f0f2f6' } },
-  rightPriceScale: { borderColor: '#d9dde5' },
-  timeScale: { borderColor: '#d9dde5', timeVisible: true, secondsVisible: false, rightOffset: 30, barSpacing: 7, minBarSpacing: 1.5, tickMarkFormatter: formatBeijingTickMark },
+  // Eye-care green (豆沙绿) background for long sessions.
+  layout: { background: { color: '#98c19e' }, textColor: '#30384a', fontSize: 11, attributionLogo: false },
+  grid: { vertLines: { color: '#89b48f' }, horzLines: { color: '#89b48f' } },
+  rightPriceScale: { borderColor: '#7aa681' },
+  timeScale: { borderColor: '#7aa681', timeVisible: true, secondsVisible: false, rightOffset: 30, barSpacing: 7, minBarSpacing: 1.5, tickMarkFormatter: formatBeijingTickMark },
   localization: { locale: 'zh-CN', timeFormatter: formatBeijingChartTime },
   crosshair: { mode: 0 },
 })
@@ -509,25 +510,85 @@ function openPosition(side: Trade['side']) {
 }
 const roundTick = (price: number) => Math.round(price * 4) / 4
 /**
- * Take profit: the nearest far-away BOS / CHoCH level in the trade's direction (swing structure first, then internal),
- * at least 3 ATRs from the entry; with none, 8 ATRs. Stop loss: the same distance on the other side (1:1).
+ * Swing highs / lows of the last SWING_WINDOW revealed bars: a bar whose high (low) is not exceeded by the
+ * SWING bars on either side. Older or smaller wiggles would make the levels too dense to step through.
+ * Near the newest bar there are fewer than SWING bars to its right: the ones there are enough (at least one),
+ * so a fresh pullback low (or high) counts as soon as the next bar holds above (below) it.
+ */
+const SWING_WINDOW = 150
+function swingPoints(bars: Candle[]) {
+  const SWING = 3
+  const highs: { index: number; price: number }[] = [], lows: { index: number; price: number }[] = []
+  for (let i = Math.max(SWING, bars.length - SWING_WINDOW); i < bars.length - 1; i += 1) {
+    let isHigh = true, isLow = true
+    for (let k = 1; k <= SWING; k += 1) {
+      const left = bars[i - k], right = bars[i + k] as Candle | undefined
+      if (left.high > bars[i].high || (right && right.high > bars[i].high)) isHigh = false
+      if (left.low < bars[i].low || (right && right.low < bars[i].low)) isLow = false
+    }
+    if (isHigh) highs.push({ index: i, price: bars[i].high })
+    if (isLow) lows.push({ index: i, price: bars[i].low })
+  }
+  return { highs, lows }
+}
+/**
+ * Levels the target / stop can sit on: swing highs and lows, plus the open (unfilled) fair value gaps of the same
+ * window — a gap counts at its far edge: its top among the highs, its bottom among the lows.
+ */
+function levelPoints(bars: Candle[]) {
+  const { highs, lows } = swingPoints(bars)
+  let gaps: { startIndex: number; remainingTop: number; remainingBottom: number }[] = []
+  try { gaps = computeSmartMoney(bars).fairValueGaps } catch { /* swing points only */ }
+  const from = bars.length - SWING_WINDOW
+  for (const gap of gaps) {
+    if (gap.startIndex < from) continue
+    const index = gap.startIndex + 1 // the middle candle of the three
+    highs.push({ index, price: gap.remainingTop })
+    lows.push({ index, price: gap.remainingBottom })
+  }
+  const byIndex = (p: { index: number }, q: { index: number }) => p.index - q.index
+  return { highs: highs.sort(byIndex), lows: lows.sort(byIndex) }
+}
+/** Average true range of the last 15 bars. */
+function averageRange(bars: Candle[]) {
+  const recent = bars.slice(-15)
+  let sum = 0
+  for (let i = 1; i < recent.length; i += 1) sum += Math.max(recent[i].high - recent[i].low, Math.abs(recent[i].high - recent[i - 1].close), Math.abs(recent[i].low - recent[i - 1].close))
+  return recent.length > 1 ? sum / (recent.length - 1) : 5
+}
+/**
+ * The steps the upper / lower line can sit on, ascending: swing highs and gap tops above `price` (upper), swing
+ * lows and gap bottoms below it (lower). Levels closer than 0.3 ATR to the previous one are the same level.
+ */
+function ladder(bars: Candle[], which: 'up' | 'down', price: number) {
+  const tick = 0.25
+  const atr = averageRange(bars)
+  const { highs, lows } = levelPoints(bars)
+  return [...new Set((which === 'up' ? highs : lows).map((point) => point.price))]
+    .filter((level) => which === 'up' ? level >= price + tick : level <= price - tick)
+    .sort((p, q) => p - q)
+    .filter((level, index, all) => index === 0 || level - all[index - 1] > atr * 0.3)
+}
+/** The stop sits at least this many points from the entry. */
+const MIN_STOP_POINTS = 10
+/**
+ * Target and stop when a position opens, both on the steps of the ladder: the stop on the first step more than
+ * MIN_STOP_POINTS from the entry, the target on the first step on the other side farther than the stop (reward
+ * more than 1x the risk). Without such a step: stop at MIN_STOP_POINTS / 3 ATR, target at 1.5x the risk.
  */
 function defaultTargets(side: Trade['side'], entry: number) {
   const bars = revealed()
-  let atr = 0
-  const recent = bars.slice(-15)
-  for (let i = 1; i < recent.length; i += 1) atr += Math.max(recent[i].high - recent[i].low, Math.abs(recent[i].high - recent[i - 1].close), Math.abs(recent[i].low - recent[i - 1].close))
-  atr = recent.length > 1 ? atr / (recent.length - 1) : 5
-  const minimum = Math.max(3 * atr, 2)
+  const atr = averageRange(bars)
   const long = side === 'long'
-  let levels: { price: number; internal: boolean }[] = []
-  try { levels = computeSmartMoney(bars).structures.map((item) => ({ price: item.price, internal: item.internal })) } catch { /* fall back to ATR */ }
-  const beyond = levels.filter((item) => long ? item.price >= entry + minimum : item.price <= entry - minimum).sort((p, q) => Math.abs(p.price - entry) - Math.abs(q.price - entry))
-  const pick = beyond.find((item) => !item.internal) ?? beyond[0]
-  const distance = Math.max(pick ? Math.abs(pick.price - entry) : 8 * atr, 1)
-  const tp = roundTick(long ? entry + distance : entry - distance)
-  const sl = roundTick(long ? entry - distance : entry + distance)
-  return { tp, sl }
+  // Steps outward from the entry: nearest first.
+  const above = ladder(bars, 'up', entry), below = ladder(bars, 'down', entry).reverse()
+  const stopSteps = long ? below : above, targetSteps = long ? above : below
+  const stopStep = stopSteps.find((level) => Math.abs(level - entry) > MIN_STOP_POINTS)
+  const risk = stopStep !== undefined ? Math.abs(stopStep - entry) : Math.max(MIN_STOP_POINTS + 0.25, 3 * atr)
+  const targetStep = targetSteps.find((level) => Math.abs(level - entry) > risk)
+  const reward = targetStep !== undefined ? Math.abs(targetStep - entry) : risk * 1.5
+  const sign = long ? 1 : -1
+  return { tp: roundTick(entry + sign * reward), sl: roundTick(entry - sign * risk) }
 }
 /** A stop or target reached while the cursor moved from `from` to `to`: the trade is closed at that level (stop first if one minute touches both). */
 function checkExits(from: number, to: number) {
@@ -554,8 +615,9 @@ function closePosition() {
   const trades = dayTrades()
   const open = trades.find((trade) => trade.exitTime === undefined)
   if (!open) return
-  open.exitTime = cursor; open.exitPrice = lastPrice
-  saveDayTrades(trades)
+  // Closed before a single new candle: the trade never really happened — drop it (no record, no marks).
+  if (open.entryTime >= cursor) saveDayTrades(trades.filter((trade) => trade !== open))
+  else { open.exitTime = cursor; open.exitPrice = lastPrice; saveDayTrades(trades) }
   refreshPanel()
 }
 /** Buttons (开多 / 开空, or 平仓 with the running result), the entry price line and the entry / exit marks on the candles. */
@@ -577,6 +639,7 @@ function refreshTrade() {
     tpLine = candles.createPriceLine({ price: open.tp, color: '#1f8f5f', lineWidth: 2, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: targetTitle(open, 'tp') })
     slLine = candles.createPriceLine({ price: open.sl, color: '#c0392b', lineWidth: 2, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: targetTitle(open, 'sl') })
   }
+  refreshNudge(open)
   const marks: SeriesMarker<Time>[] = []
   for (const trade of trades) {
     const long = trade.side === 'long'
@@ -626,6 +689,7 @@ window.addEventListener('pointermove', (event) => {
   const value = roundTick(profitSide ? Math.max(price, lastPrice + tick) : Math.min(price, lastPrice - tick))
   if (dragging === 'tp') open.tp = value; else open.sl = value
   line.applyOptions({ price: value, title: targetTitle(open, dragging) })
+  showRatio(open)
   event.preventDefault()
 }, { passive: false })
 const endDrag = () => {
@@ -637,6 +701,55 @@ const endDrag = () => {
 }
 window.addEventListener('pointerup', endDrag)
 window.addEventListener('pointercancel', endDrag)
+// --- four buttons under the chart's corner: move the upper / lower dashed line to the next swing high / low ----
+// The top pair always moves the upper line (to the swing highs), the bottom pair the lower line (to the swing lows);
+// their colour follows what that line is: long = target above (green) and stop below (red), short the other way.
+const nudgeEl = $<HTMLDivElement>('nudge')
+function refreshNudge(open: Trade | undefined) {
+  const show = !!open && open.tp !== undefined && open.sl !== undefined && lastPrice !== null && !!day && cursor < day.end
+  nudgeEl.hidden = !show
+  if (!show) return
+  const long = open!.side === 'long'
+  nudgeEl.classList.toggle('long', long)
+  nudgeEl.classList.toggle('short', !long)
+  showRatio(open!)
+  nudgeEl.style.right = `${chart.priceScale('right').width() + 8}px`
+  nudgeEl.style.bottom = `${chart.timeScale().height() + 8}px`
+}
+const rrEl = $<HTMLDivElement>('rr')
+/** Reward : risk of the open position's target and stop, shown left of the buttons. */
+function showRatio(open: Trade) {
+  if (open.tp === undefined || open.sl === undefined) return
+  const risk = Math.abs(open.entryPrice - open.sl), reward = Math.abs(open.tp - open.entryPrice)
+  rrEl.innerHTML = `<small>盈亏比</small>${risk > 0 ? String(Number((reward / risk).toFixed(2))) : '—'}`
+}
+function nudgeLine(which: 'up' | 'down', direction: 1 | -1) {
+  const price = lastPrice
+  if (price === null) return
+  const trades = dayTrades()
+  const open = trades.find((trade) => trade.exitTime === undefined)
+  if (!open || open.tp === undefined || open.sl === undefined) return
+  const long = open.side === 'long', tick = 0.25
+  // Upper line: the target of a long, the stop of a short.
+  const field: 'tp' | 'sl' = (which === 'up') === long ? 'tp' : 'sl'
+  const current = open[field]!
+  // The upper line steps between swing highs (and gap tops) above the price, the lower line between swing lows
+  // (and gap bottoms) below it.
+  const levels = ladder(revealed(), which, price)
+  const next = direction > 0 ? levels.find((price) => price > current + tick / 2) : [...levels].reverse().find((price) => price < current - tick / 2)
+  if (next === undefined) { showToast(direction > 0 ? '上方没有更高的高低点了' : '下方没有更低的高低点了'); return }
+  open[field] = roundTick(next)
+  saveDayTrades(trades)
+  const line = field === 'tp' ? tpLine : slLine
+  line?.applyOptions({ price: open[field]!, title: targetTitle(open, field) })
+  showRatio(open)
+}
+for (const button of nudgeEl.querySelectorAll<HTMLButtonElement>('button')) {
+  const which = button.dataset.line as 'up' | 'down', direction = Number(button.dataset.dir) as 1 | -1
+  button.addEventListener('pointerdown', (event) => { event.preventDefault(); event.stopPropagation() })
+  button.addEventListener('click', () => nudgeLine(which, direction))
+}
+
 longEl.addEventListener('click', () => openPosition('long'))
 shortEl.addEventListener('click', () => openPosition('short'))
 flatEl.addEventListener('click', () => closePosition())
@@ -651,13 +764,15 @@ function renderDayResult(favorite: boolean) {
   if (trades.length === 0) { dayResultEl.innerHTML = '今天没有交易'; return }
   const points = trades.reduce((sum, trade) => sum + tradePoints(trade, trade.exitPrice!), 0)
   const wins = trades.filter((trade) => tradePoints(trade, trade.exitPrice!) > 0).length
+  const losses = trades.filter((trade) => tradePoints(trade, trade.exitPrice!) < 0).length
   const time = (value: number) => formatBeijingChartTime(value as UTCTimestamp).slice(-5)
   const rows = trades.map((trade, index) => {
     const result = tradePoints(trade, trade.exitPrice!)
     return `${index + 1}. ${trade.side === 'long' ? '多' : '空'} ${time(trade.entryTime)} ${trade.entryPrice.toFixed(2)} → ${time(trade.exitTime!)} ${trade.exitPrice!.toFixed(2)} <span class="${tone(result)}">${signed(result)}</span>`
   })
   dayResultEl.innerHTML = `<div class="big ${tone(points)}">${signed(points)} 点 · ${money(points)}</div>`
-    + `<div>${trades.length} 笔 · 赚 ${wins} 笔 · 亏 ${trades.length - wins} 笔 · 胜率 ${Math.round(wins / trades.length * 100)}%</div>`
+    // Break-even trades (0 points) count neither as a win nor as a loss.
+    + `<div>${trades.length} 笔 · 赚 ${wins} 笔 · 亏 ${losses} 笔${trades.length - wins - losses ? ` · 平 ${trades.length - wins - losses} 笔` : ''} · 胜率 ${wins + losses ? Math.round(wins / (wins + losses) * 100) : 0}%</div>`
     + `<div class="trades">${rows.join('<br>')}</div>`
 }
 favDayEl.addEventListener('click', () => { toggleFavorite(); refreshPanel() })
@@ -679,12 +794,14 @@ function renderRecords() {
     const trades = (records[id]?.trades ?? []).filter((trade) => trade.exitPrice !== undefined)
     const points = trades.reduce((sum, trade) => sum + tradePoints(trade, trade.exitPrice!), 0)
     const wins = trades.filter((trade) => tradePoints(trade, trade.exitPrice!) > 0).length
-    return { id, label: history[id]?.label ?? records[id]?.label ?? String(id), lastSeen: history[id]?.lastSeen ?? 0, favorite: favorites.includes(id), finished: history[id] ? history[id].cursor >= history[id].end : false, trades: trades.length, wins, points }
+    const losses = trades.filter((trade) => tradePoints(trade, trade.exitPrice!) < 0).length
+    return { losses, id, label: history[id]?.label ?? records[id]?.label ?? String(id), lastSeen: history[id]?.lastSeen ?? 0, favorite: favorites.includes(id), finished: history[id] ? history[id].cursor >= history[id].end : false, trades: trades.length, wins, points }
   }).sort((p, q) => q.lastSeen - p.lastSeen)
   if (recordsFavOnly) rows = rows.filter((row) => row.favorite)
   const totalTrades = rows.reduce((sum, row) => sum + row.trades, 0), totalWins = rows.reduce((sum, row) => sum + row.wins, 0)
+  const decided = totalWins + rows.reduce((sum, row) => sum + row.losses, 0) // break-even trades left out of the win rate
   const totalPoints = rows.reduce((sum, row) => sum + row.points, 0)
-  recordsSumEl.innerHTML = `${rows.length} 天 · ${totalTrades} 笔 · 胜率 ${totalTrades ? Math.round(totalWins / totalTrades * 100) : 0}% · 合计 <b class="${tone(totalPoints)}">${signed(totalPoints)} 点 ${money(totalPoints)}</b>`
+  recordsSumEl.innerHTML = `${rows.length} 天 · ${totalTrades} 笔 · 胜率 ${decided ? Math.round(totalWins / decided * 100) : 0}% · 合计 <b class="${tone(totalPoints)}">${signed(totalPoints)} 点 ${money(totalPoints)}</b>`
   recordsFavEl.classList.toggle('on', recordsFavOnly)
   recordsListEl.replaceChildren(...rows.map((row) => {
     const item = document.createElement('div')

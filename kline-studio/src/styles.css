@@ -35,8 +35,9 @@ button { color: inherit; }
   background: var(--bg); color: var(--text);
 }
 .app.theme-light {
-  --bg: #ffffff; --chrome: #ffffff; --surface: #ffffff; --surface-2: #f2f5f9; --surface-hover: #e9eef5;
-  --border: #dce2ea; --border-strong: #c9d1dc; --text: #1f2937; --text-muted: #6b7280;
+  /* Eye-care green (matches the chart background #98c19e) for long sessions. */
+  --bg: #98c19e; --chrome: #a0c7a6; --surface: #aed0b3; --surface-2: #9fc3a5; --surface-hover: #91b897;
+  --border: #82ab89; --border-strong: #719c79; --text: #1a2420; --text-muted: #3f5246;
   --blue-soft: rgba(41,108,255,.1); --shadow: 0 18px 45px rgba(42,52,67,.18);
   color-scheme: light;
 }
@@ -757,6 +758,9 @@ button:disabled { opacity: .32; cursor: not-allowed; }
 .decision-risk-overlay { position: absolute; inset: 0; z-index: 42; pointer-events: none; }
 .decision-risk-line { border-top-style: solid; pointer-events: auto; cursor: ns-resize; touch-action: none; user-select: none; }
 .decision-risk-hit-area { position: absolute; z-index: 0; left: 0; right: 0; top: -24px; height: 48px; background: transparent; pointer-events: auto; cursor: ns-resize; }
+/* Labels and their buttons (手数 +/−) stay clickable above the other lines' wide drag areas when the lines are close. */
+.decision-risk-line > span { z-index: 2; }
+.decision-risk-line.entry > span { z-index: 3; }
 .decision-risk-line i { position: absolute; left: 23%; top: -7px; width: 14px; height: 14px; border: 3px solid #296cff; border-radius: 50%; background: #111722; box-shadow: 0 0 0 2px rgba(255,255,255,.45); }
 .decision-risk-line.target { border-color: #22ab94; }
 .decision-risk-line.target > span { display: flex; align-items: center; gap: 5px; background: #168d79; }

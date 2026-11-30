@@ -23,6 +23,7 @@ import { attachAbcdOverlay } from '../lib/abcdOverlay'
 import { attachMmOverlay } from '../lib/mmOverlay'
 import { attachAutoTrendlinesOverlay, type AutoTrendlinesMode } from '../lib/trendlines'
 import { attachBarCountOverlay } from '../lib/barCountOverlay'
+import { attachEconEventsOverlay } from '../mobile/econEvents'
 import { visibleBarCountSides, type BarCountSettings } from '../lib/barCountSettings'
 import { visibleThreePushTimeframes, type ThreePushSettings } from '../lib/threePushSettings'
 import { visibleAbcdKinds, visibleAbcdTimeframes, type AbcdSettings } from '../lib/abcdSettings'
@@ -166,6 +167,8 @@ interface SeriesState {
   mm?: ReturnType<typeof attachMmOverlay>
   autoTrend?: ReturnType<typeof attachAutoTrendlinesOverlay>
   barCount?: ReturnType<typeof attachBarCountOverlay>
+  /** CPI / 非农 / PPI / GDP / PCE / 利率决议: orange dashed lines, drawn ahead of the candles too. */
+  econ?: ReturnType<typeof attachEconEventsOverlay>
 }
 
 interface TradeConnectionSegment extends ReplayTradeConnectionSpec {
@@ -590,6 +593,8 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
   useEffect(() => {
     futureTradingTimesRef.current = futureTradingTimes ?? []
     seriesRef.current?.smc?.setFutureTimes(futureTradingTimesRef.current)
+    const series = seriesRef.current
+    series?.econ?.setTimes([...series.data.map((candle) => candle.time), ...futureTradingTimesRef.current])
   }, [futureTradingTimes])
   const pendingRangeRef = useRef<{ range: { from: number; to: number }; expires: number } | null>(null)
   const blackBarTimesRef = useRef<readonly number[]>(blackBarTimes ?? [])
@@ -1205,15 +1210,16 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
     const chart = createChart(container, {
       autoSize: true,
       layout: {
-        background: { type: ColorType.Solid, color: dark ? '#131722' : '#ffffff' },
-        textColor: dark ? '#b2b5be' : '#787b86',
+        // Light theme: eye-care green (豆沙绿) for long sessions.
+        background: { type: ColorType.Solid, color: dark ? '#131722' : '#98c19e' },
+        textColor: dark ? '#b2b5be' : '#4a5a4e',
         fontFamily: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif',
         fontSize: 14,
         attributionLogo: true,
       },
       grid: {
-        vertLines: { color: dark ? '#1e222d' : '#f0f3fa', style: 1 },
-        horzLines: { color: dark ? '#1e222d' : '#f0f3fa', style: 1 },
+        vertLines: { color: dark ? '#1e222d' : '#89b48f', style: 1 },
+        horzLines: { color: dark ? '#1e222d' : '#89b48f', style: 1 },
       },
       crosshair: {
         mode: CrosshairMode.Normal,
@@ -1317,6 +1323,10 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
       series.smc.setShowFilledGaps(showFilledGapsRef.current)
       series.smc.setData(dataRef.current)
       series.smc.setFutureTimes(futureTradingTimesRef.current)
+    }
+    if (chartType !== 'line' && chartType !== 'area') {
+      series.econ = attachEconEventsOverlay(chart, mainSeries)
+      series.econ.setTimes([...dataRef.current.map((candle) => candle.time), ...futureTradingTimesRef.current])
     }
     if (indicators.threePush !== false && chartType !== 'line' && chartType !== 'area') {
       series.threePush = attachThreePushOverlay(chart, mainSeries, {
@@ -1850,6 +1860,7 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
       signalRangeSegmentsRef.current = []
       setSignalRangeSegments([])
       series.smc?.destroy()
+      series.econ?.destroy()
       series.threePush?.destroy()
       series.abcd?.destroy()
       series.mm?.destroy()
@@ -1913,6 +1924,7 @@ export const ChartSurface = forwardRef<ChartSurfaceHandle, ChartSurfaceProps>(fu
       if (hydrationViewRef.current) savedViewRef.current = hydrationViewRef.current
       updateSeries(series, data, chartType, indicators, { times: new Set(blackBarTimesRef.current), border: blackBorderRef.current }, hiddenTailRef.current)
       series.smc?.setData(data)
+      series.econ?.setTimes([...data.map((candle) => candle.time), ...futureTradingTimesRef.current])
       series.autoTrend?.setData(data)
       series.barCount?.setData(data)
     }

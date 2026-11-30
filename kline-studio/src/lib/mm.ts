@@ -142,7 +142,15 @@ function minTree(values: Float64Array) {
  * A high not exceeded yet. `leftLow` = lowest price between the higher high to its left and it. `base` = where its
  * swing (range) began: itself, or the earlier top it pushed just above in a failed breakout (L is searched after it).
  */
-interface Candidate { index: number, price: number, base: number, leftLow: number, leftLowIndex: number }
+interface Candidate {
+  index: number, price: number, base: number, leftLow: number, leftLowIndex: number
+  /**
+   * The level the MM is measured from (H). Usually the high itself; when this high is a wick that poked just past the
+   * top before it and closed back (a failed breakout), that top stays the level: the range's edge does not move with
+   * the wick, so the target and the gap are measured from where the range really was broken.
+   */
+  level: number, levelIndex: number
+}
 
 interface Running { pattern: MmPattern, limit: number }
 
@@ -190,17 +198,18 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
     // The same range's bottom on the other side of H (a double bottom): measure from the lower of the two.
     if (c.leftLow < side.low(li) && side.low(li) - c.leftLow <= options.doubleBottomAtr * unit) li = c.leftLowIndex
     const lValue = side.low(li)
-    const prominence = Math.min(c.price - lValue, c.price - c.leftLow) / unit
+    const level = c.level
+    const prominence = Math.min(level - lValue, level - c.leftLow) / unit
     if (prominence < options.minLegAtr) return 'small'
     const bar = candles[i], range = bar.high - bar.low
     const closeAt = range > 0 ? (side.close(i) - side.low(i)) / range : 0
     if (range < options.minBreakoutRangeAtr * atr[i] || Math.abs(bar.close - bar.open) < options.minBreakoutBody * range || closeAt < options.minBreakoutClose) return 'bar'
     const h = side.high(i)
-    const bodyH = side.bodyHigh(c.index), bodyL = side.bodyLow(li)
-    const target = c.price + (c.price - lValue), bodyTarget = bodyH + (bodyH - bodyL)
+    const bodyH = side.bodyHigh(c.levelIndex), bodyL = side.bodyLow(li)
+    const target = level + (level - lValue), bodyTarget = bodyH + (bodyH - bodyL)
     const pattern: MmPattern = {
       direction: side.direction,
-      l: point(side, li, lValue), h: point(side, c.index, c.price), breakoutIndex: i, confirmedIndex: -1,
+      l: point(side, li, lValue), h: point(side, c.levelIndex, level), breakoutIndex: i, confirmedIndex: -1,
       target: side.sign * target, bodyTarget: side.sign * bodyTarget,
       extreme: point(side, i, h), status: 'pending', endIndex: -1, bodyReachedIndex: -1, atr: unit, prominence, kind: 'swing',
     }
@@ -286,12 +295,15 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
       // (where L is looked for) still starts at the old one.
       else if (rejected && h - c.price <= options.overshootAtr * atr[c.index] && c.price - c.leftLow >= options.minLegAtr * atr[c.index]) failed = c
     }
-    if (failed) { stack.push({ index: i, price: h, base: failed.base, leftLow: failed.leftLow, leftLowIndex: failed.leftLowIndex }); return }
+    if (failed) {
+      stack.push({ index: i, price: h, base: failed.base, leftLow: failed.leftLow, leftLowIndex: failed.leftLowIndex, level: failed.price, levelIndex: failed.index })
+      return
+    }
     // An equal high is the same top (double top): keep the first one.
     if (stack.length && stack[stack.length - 1].price === h) return
     const left = stack[stack.length - 1]
     const leftLowIndex = side.lowest(left ? left.index + 1 : 0, i)
-    stack.push({ index: i, price: h, base: i, leftLow: side.low(leftLowIndex), leftLowIndex })
+    stack.push({ index: i, price: h, base: i, leftLow: side.low(leftLowIndex), leftLowIndex, level: h, levelIndex: i })
   }
 
   for (let i = 0; i < candles.length; i += 1) for (const side of sides) step(side, i)

@@ -33,8 +33,6 @@ export interface AbcdChartOptions {
  */
 /** A pattern that has just reached D keeps its full line for this many more chart bars before it shrinks to a short one. */
 const KEEP_AFTER_REACH = 5
-/** Bars a settled pattern's D line continues to the right of D, by level (never less than the usual half-width). */
-const SETTLED_BARS_RIGHT: Record<string, number> = { '1m': 3, '5m': 6, '15m': 12, '30m': 20, '1h': 32 }
 
 export function attachAbcdOverlay(chart: IChartApi, series: ISeriesApi<SeriesType>, options: AbcdChartOptions = {}) {
   const levels = options.levels ?? ABCD_TIMEFRAMES.map((t) => t.label)
@@ -57,8 +55,8 @@ export function attachAbcdOverlay(chart: IChartApi, series: ISeriesApi<SeriesTyp
     const centre = p.e?.index ?? p.c.index, half = Math.min(6, Math.max(3, (centre - p.c.index) / 2))
     // Just settled (D reached within the last KEEP_AFTER_REACH bars): the line still runs on to the right edge.
     const recent = lastData ? lastData.length - 1 - centre < KEEP_AFTER_REACH : false
-    // Otherwise a short line; the bigger the level, the longer it runs on to the right of D.
-    const x0 = x(centre - half), x1 = recent ? 100000 : x(centre + Math.max(half, SETTLED_BARS_RIGHT[p.timeframe] ?? half))
+    // Otherwise a short line ending at the bar where the CD leg ended: price got there, it does not run on to the right.
+    const x0 = x(centre - half), x1 = recent ? 100000 : x(centre + 1)
     return x0 === null || x1 === null ? null : [x0, x1]
   }
   /**

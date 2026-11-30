@@ -24,8 +24,8 @@ export interface AbcdOptions {
   atrPeriod: number
   minPullbackBars: number
   minPullbackAtr: number
-  /** The AB leg must be at least this many ATR long, so micro legs are not measured. */
-  minLegAtr: number
+  /** A, B and C must each be the highest / lowest of this many bars on either side. */
+  swingBars: number
   /** The CD leg may stop this many ATR short of D and still count as reaching it. */
   shortAtr: number
   /** The CD leg's extreme may run this many ATR past D. */
@@ -43,7 +43,7 @@ export const DEFAULT_ABCD_OPTIONS: AbcdOptions = {
   atrPeriod: 20,
   minPullbackBars: 2,
   minPullbackAtr: 1,
-  minLegAtr: 3,
+  swingBars: 3,
   shortAtr: 0.5,
   overAtr: 0.5,
   pinAtr: 1.5,
@@ -197,7 +197,7 @@ export function detectAbcd(candles: readonly Candle[], overrides: Partial<AbcdOp
       k -= 2
     }
     const bIndex = pivots[f.position].index, unit = atr[bIndex]
-    if (k < 0 || value(k) >= f.c || f.b - value(k) < options.minLegAtr * unit) {
+    if (k < 0 || value(k) >= f.c) {
       if (f.pattern) f.pattern.abandoned = true // C under A (or no measurable leg): not a valid projection, for now.
       return
     }
@@ -286,7 +286,19 @@ export function detectAbcd(candles: readonly Candle[], overrides: Partial<AbcdOp
       if (rising ? candles[j].low < back : candles[j].high > back) { back = rising ? candles[j].low : candles[j].high; backIndex = j }
     }
   }
-  return patterns.sort((x, y) => x.b.index - y.b.index)
+  // A, B and C must be clear swings: the extreme of the bars around them, not a wiggle inside a leg.
+  const clear = (index: number, price: number, high: boolean, until: number) => {
+    const w = Math.max(0, Math.floor(options.swingBars))
+    for (let j = Math.max(0, index - w); j <= Math.min(until, index + w); j += 1) {
+      if (j !== index && (high ? candles[j].high > price : candles[j].low < price)) return false
+    }
+    return true
+  }
+  return patterns.filter((p) => {
+    if (p.abandoned) return true // Already out of play; kept so callers can see it was dropped.
+    const up = p.direction === 'up', until = p.confirmedIndex >= 0 ? p.confirmedIndex - 1 : candles.length - 1
+    return clear(p.a.index, p.a.price, !up, candles.length - 1) && clear(p.b.index, p.b.price, up, until) && clear(p.c.index, p.c.price, !up, until)
+  }).sort((x, y) => x.b.index - y.b.index)
 }
 
 export interface SpikeChannelOptions {

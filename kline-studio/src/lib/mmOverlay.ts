@@ -30,8 +30,6 @@ export interface MmChartOptions {
  * Hovering a target line shows the measurement: L → H (the broken swing point), the broken level up to the breakout
  * bar, the equal distance H → target, and the prices.
  */
-/** How many chart bars a reached MM's line continues to the right of the bar that reached it, by MM timeframe. */
-const REACHED_BARS_RIGHT: Record<string, number> = { '1m': 3, '5m': 6, '15m': 12, '30m': 20, '1h': 32 }
 
 export function attachMmOverlay(chart: IChartApi, series: ISeriesApi<SeriesType>, options: MmChartOptions = {}) {
   const levels = options.levels ?? MM_TIMEFRAMES.map((t) => t.label)
@@ -52,8 +50,9 @@ export function attachMmOverlay(chart: IChartApi, series: ISeriesApi<SeriesType>
   /** Horizontal extent of the target line: breakout → right edge while live, a short line where it was reached. */
   const targetSpan = (p: ChartMm, width: number): [number, number] | null => {
     if (p.live) { const from = x(p.breakoutIndex); return from === null ? null : [from, width] }
-    // A bit before and after where it was reached (never earlier than the breakout bar); the bigger the MM's timeframe, the longer it runs on to the right.
-    const x0 = x(Math.max(p.breakoutIndex, p.endIndex - 4)), x1 = x(p.endIndex + (REACHED_BARS_RIGHT[p.timeframe] ?? 3))
+    // A few bars before where it was reached (never earlier than the breakout bar), ending at the bar that reached it:
+    // once price is through the target the line has done its job, so it does not run on to the right.
+    const x0 = x(Math.max(p.breakoutIndex, p.endIndex - 4)), x1 = x(p.endIndex + 1)
     return x0 === null || x1 === null ? null : [x0, x1]
   }
   const recompute = () => {

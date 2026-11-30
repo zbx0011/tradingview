@@ -9,8 +9,17 @@
       * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
       html, body { margin: 0; height: 100%; overflow: hidden; background: #11151c; color: #e8ecf3; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; user-select: none; -webkit-user-select: none; touch-action: none; }
       #app { display: flex; height: 100%; width: 100%; }
-      #chart-wrap { position: relative; flex: 1 1 auto; min-width: 0; background: #fff; }
+      #chart-wrap { position: relative; flex: 1 1 auto; min-width: 0; background: #98c19e; }
       #chart { position: absolute; inset: 0; }
+      #nudge { position: absolute; z-index: 4; display: flex; align-items: center; gap: 6px; }
+      #nudge .pad { display: grid; grid-template-columns: repeat(2, 64px); gap: 5px; }
+      #rr { padding: 4px 8px; border-radius: 7px; background: rgba(17,21,28,.82); color: #fff; font-size: 12px; font-weight: 700; line-height: 1.35; text-align: center; white-space: nowrap; }
+      #rr small { display: block; color: #aeb7c6; font-size: 10.5px; font-weight: 600; }
+      #nudge[hidden] { display: none; }
+      #nudge button { height: 30px; padding: 0; border: 0; border-radius: 7px; color: #fff; font-size: 12.5px; font-weight: 700; box-shadow: 0 2px 4px rgba(0,0,0,.18); touch-action: none; user-select: none; -webkit-user-select: none; }
+      #nudge.long .up, #nudge.short .down { background: rgba(22,141,121,.92); }
+      #nudge.long .down, #nudge.short .up { background: rgba(213,60,74,.92); }
+      #nudge button:active { filter: brightness(.85); }
       #badge { position: absolute; left: 8px; top: 6px; z-index: 3; padding: 3px 8px; border-radius: 6px; background: rgba(17, 21, 28, .78); color: #fff; font-size: 12px; line-height: 1.35; pointer-events: none; }
       #badge b { font-weight: 600; }
       #message { position: absolute; inset: 0; z-index: 4; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(255, 255, 255, .92); color: #1b2230; font-size: 15px; text-align: center; white-space: pre-line; }
@@ -84,6 +93,15 @@
       <div id="chart-wrap">
         <div id="chart"></div>
         <div id="badge"></div>
+        <div id="nudge" hidden>
+          <div id="rr"></div>
+          <div class="pad">
+          <button type="button" class="up" data-line="up" data-dir="-1">上线 ▼</button>
+          <button type="button" class="up" data-line="up" data-dir="1">上线 ▲</button>
+          <button type="button" class="down" data-line="down" data-dir="1">下线 ▲</button>
+          <button type="button" class="down" data-line="down" data-dir="-1">下线 ▼</button>
+          </div>
+        </div>
         <div id="message">正在载入…</div>
         <div id="day-end" hidden>
           <div class="title">本日结束</div>

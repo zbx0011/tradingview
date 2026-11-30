@@ -1829,20 +1829,33 @@ export function DecisionPricePicker({ value, symbol, toPrice, toY, onChange, onC
   </div>
 }
 
+/** The line drag in progress (only one at a time): ends it, removing its window listeners. */
+let endActiveLineDrag: (() => void) | null = null
+
 function useLineDrag(toPrice: (y: number) => number | null, onValue: (price: number) => void) {
-  const moveRef = useRef<((event: PointerEvent) => void) | null>(null)
-  useEffect(() => () => {
-    if (moveRef.current) window.removeEventListener('pointermove', moveRef.current)
-  }, [])
+  const endRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { endRef.current?.() }, [])
   return (event: React.PointerEvent) => {
     if (event.button !== 0) return
     event.preventDefault()
     event.stopPropagation()
     const root = (event.currentTarget as HTMLElement).closest('.decision-risk-overlay') as HTMLElement | null
     if (!root) return
+    // A drag whose release was missed (button let go outside the window) must not keep following the
+    // pointer: otherwise grabbing the stop line would move the entry line too.
+    endActiveLineDrag?.()
     const pointerId = event.pointerId
+    const end = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
+      if (endActiveLineDrag === end) endActiveLineDrag = null
+      if (endRef.current === end) endRef.current = null
+    }
     const move = (pointer: PointerEvent) => {
       if (pointer.pointerId !== pointerId) return
+      // The button is no longer held: the release happened where we could not see it.
+      if (pointer.pointerType === 'mouse' && (pointer.buttons & 1) === 0) { end(); return }
       pointer.preventDefault()
       const rect = root.getBoundingClientRect()
       const price = toPrice(pointer.clientY - rect.top)
@@ -1850,12 +1863,10 @@ function useLineDrag(toPrice: (y: number) => number | null, onValue: (price: num
     }
     const up = (pointer: PointerEvent) => {
       if (pointer.pointerId !== pointerId) return
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', up)
-      window.removeEventListener('pointercancel', up)
-      moveRef.current = null
+      end()
     }
-    moveRef.current = move
+    endActiveLineDrag = end
+    endRef.current = end
     window.addEventListener('pointermove', move, { passive: false })
     window.addEventListener('pointerup', up)
     window.addEventListener('pointercancel', up)

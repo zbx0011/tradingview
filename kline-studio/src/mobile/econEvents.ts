@@ -458,6 +458,7 @@ export function attachEconEventsOverlay(chart: IChartApi, series: ISeriesApi<Ser
   const draw = (context: CanvasRenderingContext2D, width: number, height: number) => {
     if (times.length < 2) return
     const step = times[1] - times[0]
+    if (step >= 86_400) return // daily or longer bars: one line per release would fill the chart
     const first = times[0], last = times[times.length - 1] + step
     const events = econEventsBetween(first, last)
     if (!events.length) return

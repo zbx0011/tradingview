@@ -76,14 +76,15 @@ describe('detectMm', () => {
     expect(top.prominence).toBeGreaterThan(small.prominence)
   })
 
-  it('keeps the range when a wick pokes just above the top and closes back inside', () => {
+  it('keeps the range, and measures from the old top, when a wick pokes just above it and closes back inside', () => {
     const candles = walk([100, ...run(100, 120), ...run(120, 110), ...run(110, 115), ...run(115, 108), ...run(108, 119)])
     const t = candles[candles.length - 1].time
     candles.push({ time: t + 60, open: 119, high: 120.75, low: 118.75, close: 119.25, volume: 1 })
     const rest = walk([119.25, ...run(119, 117), ...run(117, 124)]).slice(1).map((c, k) => ({ ...c, time: t + 120 + k * 60 }))
-    const [p] = ups([...candles, ...rest]).filter((x) => x.h.price === 120.75)
+    // The wick (120.75) does not move the range's edge: H stays the old top 120.25.
+    const [p] = ups([...candles, ...rest]).filter((x) => x.h.price === 120.25)
     expect(p.l.price).toBeCloseTo(107.75)
-    expect(p.target).toBeCloseTo(133.75)
+    expect(p.target).toBeCloseTo(132.75)
   })
 
   it('measures from the lower bottom of a double bottom on the left of H', () => {
