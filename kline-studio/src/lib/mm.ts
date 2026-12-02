@@ -41,6 +41,8 @@ export interface MmOptions {
   minBreakoutClose: number
   /** 下一根K线收盘要继续越过突破K线的收盘。 */
   followThrough: boolean
+  /** 突破K线振幅至少这么多个 ATR（大K线）时，跟随K可以晚一根：后面两根里有一根收盘继续越过就算。 */
+  bigBreakoutAtr: number
   /** 突破后最多跟踪 (突破 − L) 的这么多倍根数。 */
   maxDurationMultiple: number
   /** 影线冲过顶部不到这么多个 ATR、收盘回到这根K线远离影线的那一半（突破失败、留下影线）：这根影线成为新的顶，区间不变。 */
@@ -63,6 +65,7 @@ export const DEFAULT_MM_OPTIONS: MmOptions = {
   minBreakoutBody: 0.6,
   minBreakoutClose: 0.67,
   followThrough: true,
+  bigBreakoutAtr: 2,
   maxDurationMultiple: 4,
   overshootAtr: 1,
   doubleBottomAtr: 1,
@@ -141,20 +144,15 @@ function minTree(values: Float64Array) {
 /**
  * A high not exceeded yet. `leftLow` = lowest price between the higher high to its left and it. `base` = where its
  * swing (range) began: itself, or the earlier top it pushed just above in a failed breakout (L is searched after it).
+ * A wick that poked just past the top and closed back becomes the top itself (H, and the gap, are measured from it).
  */
 interface Candidate {
   index: number, price: number, base: number, leftLow: number, leftLowIndex: number
-  /**
-   * The level the MM is measured from (H). Usually the high itself; when this high is a wick that poked just past the
-   * top before it and closed back (a failed breakout), that top stays the level: the range's edge does not move with
-   * the wick, so the target and the gap are measured from where the range really was broken.
-   */
-  level: number, levelIndex: number
 }
 
 interface Running { pattern: MmPattern, limit: number }
 
-interface Pending { pattern: MmPattern, limit: number, reachedOnBreakout: boolean }
+interface Pending { pattern: MmPattern, limit: number, reachedOnBreakout: boolean, deadline: number }
 
 export function detectMm(candles: readonly Candle[], overrides: Partial<MmOptions> = {}): MmPattern[] {
   if (candles.length < 3) return []
@@ -198,18 +196,18 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
     // The same range's bottom on the other side of H (a double bottom): measure from the lower of the two.
     if (c.leftLow < side.low(li) && side.low(li) - c.leftLow <= options.doubleBottomAtr * unit) li = c.leftLowIndex
     const lValue = side.low(li)
-    const level = c.level
+    const level = c.price
     const prominence = Math.min(level - lValue, level - c.leftLow) / unit
     if (prominence < options.minLegAtr) return 'small'
     const bar = candles[i], range = bar.high - bar.low
     const closeAt = range > 0 ? (side.close(i) - side.low(i)) / range : 0
     if (range < options.minBreakoutRangeAtr * atr[i] || Math.abs(bar.close - bar.open) < options.minBreakoutBody * range || closeAt < options.minBreakoutClose) return 'bar'
     const h = side.high(i)
-    const bodyH = side.bodyHigh(c.levelIndex), bodyL = side.bodyLow(li)
+    const bodyH = side.bodyHigh(c.index), bodyL = side.bodyLow(li)
     const target = level + (level - lValue), bodyTarget = bodyH + (bodyH - bodyL)
     const pattern: MmPattern = {
       direction: side.direction,
-      l: point(side, li, lValue), h: point(side, c.levelIndex, level), breakoutIndex: i, confirmedIndex: -1,
+      l: point(side, li, lValue), h: point(side, c.index, level), breakoutIndex: i, confirmedIndex: -1,
       target: side.sign * target, bodyTarget: side.sign * bodyTarget,
       extreme: point(side, i, h), status: 'pending', endIndex: -1, bodyReachedIndex: -1, atr: unit, prominence, kind: 'swing',
     }
@@ -219,7 +217,8 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
     // The breakout bar itself may already reach the target.
     const reachedOnBreakout = h >= target - options.reachAtr * unit
     if (h >= bodyTarget - options.reachAtr * unit) pattern.bodyReachedIndex = i
-    if (options.followThrough) side.pending.push({ pattern, limit, reachedOnBreakout })
+    const deadline = i + (range >= options.bigBreakoutAtr * atr[Math.max(0, i - 1)] ? 2 : 1)
+    if (options.followThrough) side.pending.push({ pattern, limit, reachedOnBreakout, deadline })
     else {
       pattern.confirmedIndex = i
       if (reachedOnBreakout) { pattern.status = 'reached'; pattern.endIndex = i }
@@ -245,15 +244,24 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
   const step = (side: Side, i: number) => {
     const h = side.high(i), l = side.low(i)
     // Breakouts waiting for follow-through: this bar must close beyond the breakout bar's close.
-    for (const q of side.pending) {
+    side.pending = side.pending.filter((q) => {
       const { pattern } = q
       if (side.close(i) > side.close(pattern.breakoutIndex)) {
         pattern.confirmedIndex = i
         if (q.reachedOnBreakout) { pattern.status = 'reached'; pattern.endIndex = pattern.breakoutIndex }
         else { pattern.status = 'live'; side.running.push({ pattern, limit: q.limit }) }
-      } else { dropped.add(pattern); side.watch.push({ pattern, limit: q.limit }) }
-    }
-    side.pending = []
+        return false
+      }
+      // After a big breakout bar one pause bar is allowed, as long as it stays beyond the broken top.
+      if (i < q.deadline && side.close(i) > side.sign * pattern.h.price) {
+        if (h > side.sign * pattern.extreme.price) pattern.extreme = point(side, i, h)
+        if (h >= side.sign * pattern.target - options.reachAtr * pattern.atr) q.reachedOnBreakout = true
+        if (pattern.bodyReachedIndex < 0 && h >= side.sign * pattern.bodyTarget - options.reachAtr * pattern.atr) pattern.bodyReachedIndex = i
+        return true
+      }
+      dropped.add(pattern); side.watch.push({ pattern, limit: q.limit })
+      return false
+    })
     side.watch = side.watch.filter(({ pattern, limit }) => {
       if (side.close(i) <= side.sign * pattern.h.price) { handOn(side, pattern); return false }
       return i < limit && side.low(i) >= side.sign * pattern.l.price
@@ -296,14 +304,14 @@ export function detectMm(candles: readonly Candle[], overrides: Partial<MmOption
       else if (rejected && h - c.price <= options.overshootAtr * atr[c.index] && c.price - c.leftLow >= options.minLegAtr * atr[c.index]) failed = c
     }
     if (failed) {
-      stack.push({ index: i, price: h, base: failed.base, leftLow: failed.leftLow, leftLowIndex: failed.leftLowIndex, level: failed.price, levelIndex: failed.index })
+      stack.push({ index: i, price: h, base: failed.base, leftLow: failed.leftLow, leftLowIndex: failed.leftLowIndex })
       return
     }
     // An equal high is the same top (double top): keep the first one.
     if (stack.length && stack[stack.length - 1].price === h) return
     const left = stack[stack.length - 1]
     const leftLowIndex = side.lowest(left ? left.index + 1 : 0, i)
-    stack.push({ index: i, price: h, base: i, leftLow: side.low(leftLowIndex), leftLowIndex, level: h, levelIndex: i })
+    stack.push({ index: i, price: h, base: i, leftLow: side.low(leftLowIndex), leftLowIndex })
   }
 
   for (let i = 0; i < candles.length; i += 1) for (const side of sides) step(side, i)

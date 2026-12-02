@@ -1,0 +1,2259 @@
+//@version=6
+indicator("K线工坊 · SMC / AB=CD / MM / 趋势线", shorttitle = "K线工坊", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500, max_bars_back = 5000, calc_bars_count = 16000)
+
+// 与 K线工坊（tradingview-clean / kline-studio）src/lib 下的 smartMoney.ts、abcd.ts、mm.ts、autoTrendlines.ts、trendlines.ts
+// 逐行对应的移植：同样的 K 线进来，算出同样的结构 / 缺口 / AB=CD / MM / 趋势线。
+// Smart Money Concepts 部分源自 "Smart Money Concepts [LuxAlgo]"（© LuxAlgo, CC BY-NC-SA 4.0）。
+
+// ───────────────────────────── 设置 ─────────────────────────────
+G_SMC = "SMC"
+G_AB = "AB=CD"
+G_MM = "MM"
+G_TL = "趋势线"
+G_SHOW = "显示"
+iSmc = input.bool(true, "SMC", group = G_SMC)
+iSmcFilled = input.bool(false, "已回补缺口（历史层）", group = G_SMC)
+iSmcDays = input.bool(true, "交易日 / 美股开盘竖线", group = G_SMC)
+iAb = input.bool(true, "AB=CD", group = G_AB)
+iAbLeg = input.bool(true, "两腿", inline = "abk", group = G_AB)
+iAbSpike = input.bool(true, "急速转通道", inline = "abk", group = G_AB)
+iAb1 = input.bool(true, "1m", inline = "abt", group = G_AB)
+iAb5 = input.bool(true, "5m", inline = "abt", group = G_AB)
+iAb15 = input.bool(true, "15m", inline = "abt", group = G_AB)
+iAb30 = input.bool(true, "30m", inline = "abt", group = G_AB)
+iAb60 = input.bool(true, "1h", inline = "abt", group = G_AB)
+iMm = input.bool(true, "MM", group = G_MM)
+iMmSwing = input.bool(true, "突破点", inline = "mmk", group = G_MM)
+iMmSpike = input.bool(true, "连续大K", inline = "mmk", group = G_MM)
+iMm1 = input.bool(true, "1m", inline = "mmt", group = G_MM)
+iMm5 = input.bool(true, "5m", inline = "mmt", group = G_MM)
+iMm15 = input.bool(true, "15m", inline = "mmt", group = G_MM)
+iMm30 = input.bool(true, "30m", inline = "mmt", group = G_MM)
+iMm60 = input.bool(true, "1h", inline = "mmt", group = G_MM)
+iTl = input.bool(true, "趋势线", group = G_TL)
+iTlMode = input.string("默认", "模式", options = ["默认", "最近"], group = G_TL, tooltip = "默认：只画最新K线附近的线（上下各 2 条）；最近：所有还没破的线，最好的 8 条 + 最新 2 条两点线")
+iFull = input.bool(false, "显示完整测量（K线工坊里鼠标悬停才出现的折线和文字）", group = G_SHOW)
+iWindow = input.int(1500, "历史标注只画最近多少根K线", minval = 100, maxval = 10000, group = G_SHOW, tooltip = "TradingView 每个脚本最多 500 条线 / 500 个标签 / 500 个框，太早的历史标注不画")
+
+const float INF = 1e300
+const int MAX_CHART_BARS = 16000
+const int MAX_HISTORY = 20000
+
+// ───────────────────────────── K线数组 ─────────────────────────────
+type Bars
+    array<int> t
+    array<float> o
+    array<float> h
+    array<float> l
+    array<float> c
+    array<int> ht
+    array<int> lt
+
+newBars() =>
+    Bars.new(array.new<int>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<float>(), array.new<int>(), array.new<int>())
+
+barsPush(Bars b, int tt, float oo, float hh, float ll, float cc) =>
+    b.t.push(tt)
+    b.o.push(oo)
+    b.h.push(hh)
+    b.l.push(ll)
+    b.c.push(cc)
+    b.ht.push(tt)
+    b.lt.push(tt)
+
+// Copy of [fromI, to) (to exclusive).
+barsSlice(Bars b, int fromI, int upto) =>
+    Bars.new(b.t.slice(fromI, upto).copy(), b.o.slice(fromI, upto).copy(), b.h.slice(fromI, upto).copy(), b.l.slice(fromI, upto).copy(), b.c.slice(fromI, upto).copy(), b.ht.slice(fromI, upto).copy(), b.lt.slice(fromI, upto).copy())
+
+lowerBound(array<int> ts, int tt) =>
+    int lo = 0
+    int hi = ts.size()
+    while lo < hi
+        int mid = math.floor((lo + hi) / 2.0)
+        if ts.get(mid) < tt
+            lo := mid + 1
+        else
+            hi := mid
+    lo
+
+// OHLC buckets that remember when, inside the bucket, the high and the low happened.
+aggregate(Bars src, int secs) =>
+    Bars out = newBars()
+    int ms = secs * 1000
+    int n = src.t.size()
+    int i = 0
+    while i < n
+        int tt = src.t.get(i)
+        int bt = math.floor(tt / float(ms)) * ms
+        int m = out.t.size()
+        if m == 0 or out.t.get(m - 1) != bt
+            out.t.push(bt)
+            out.o.push(src.o.get(i))
+            out.h.push(src.h.get(i))
+            out.l.push(src.l.get(i))
+            out.c.push(src.c.get(i))
+            out.ht.push(src.ht.get(i))
+            out.lt.push(src.lt.get(i))
+        else
+            if src.h.get(i) > out.h.get(m - 1)
+                out.h.set(m - 1, src.h.get(i))
+                out.ht.set(m - 1, src.ht.get(i))
+            if src.l.get(i) < out.l.get(m - 1)
+                out.l.set(m - 1, src.l.get(i))
+                out.lt.set(m - 1, src.lt.get(i))
+            out.c.set(m - 1, src.c.get(i))
+        i += 1
+    int sz = out.t.size()
+    sz > MAX_HISTORY ? barsSlice(out, sz - MAX_HISTORY, sz) : out
+
+// Typical spacing of the candles in seconds (median of the gaps between neighbours, last 200).
+chartBarSeconds(Bars b) =>
+    array<int> steps = array.new<int>()
+    int n = b.t.size()
+    int i = math.max(1, n - 200)
+    while i < n
+        int st = b.t.get(i) - b.t.get(i - 1)
+        if st > 0
+            steps.push(st)
+        i += 1
+    int res = 0
+    if steps.size() > 0
+        steps.sort(order.ascending)
+        res := math.round(steps.get(math.floor(steps.size() / 2.0)) / 1000.0)
+    res
+
+// ATR as K线工坊 abcd.ts / mm.ts compute it: a running mean until `period`, then Wilder smoothing.
+atrValues(Bars b, int period) =>
+    int n = b.t.size()
+    array<float> res = array.new<float>(n, 0.0)
+    float sum = 0.0
+    float prev = 0.0
+    int i = 0
+    while i < n
+        float lastClose = i > 0 ? b.c.get(i - 1) : b.c.get(i)
+        float hh = b.h.get(i)
+        float ll = b.l.get(i)
+        float rng = math.max(hh - ll, math.abs(hh - lastClose), math.abs(ll - lastClose))
+        if i < period
+            sum += rng
+            prev := sum / (i + 1)
+        else
+            prev := (prev * (period - 1) + rng) / period
+        res.set(i, prev)
+        i += 1
+    res
+
+// Up-space accessors: sign 1 = as is, sign -1 = mirrored (a down move becomes an up move).
+sHigh(Bars b, int sign, int i) => sign > 0 ? b.h.get(i) : -b.l.get(i)
+sLow(Bars b, int sign, int i) => sign > 0 ? b.l.get(i) : -b.h.get(i)
+sOpen(Bars b, int sign, int i) => sign * b.o.get(i)
+sClose(Bars b, int sign, int i) => sign * b.c.get(i)
+sBodyHigh(Bars b, int sign, int i) => sign > 0 ? math.max(b.o.get(i), b.c.get(i)) : -math.min(b.o.get(i), b.c.get(i))
+sBodyLow(Bars b, int sign, int i) => sign > 0 ? math.min(b.o.get(i), b.c.get(i)) : -math.max(b.o.get(i), b.c.get(i))
+
+// The chart: its candles (bounded like K线工坊's chart window), bar sz, and the time ↔ logical index mapping.
+type Chart
+    Bars b
+    int secs
+    int ms
+    int last
+
+// Fractional logical index of a time on the chart (K线工坊 indexAt).
+indexAt(Chart ch, int tt) =>
+    int bucket = math.floor(tt / float(ch.ms)) * ch.ms
+    int idx = lowerBound(ch.b.t, bucket)
+    int n = ch.b.t.size()
+    float res = 0.0
+    if idx < n and ch.b.t.get(idx) == bucket
+        res := idx + (tt - bucket) / float(ch.ms)
+    else if idx == 0
+        res := (tt - ch.b.t.get(0)) / float(ch.ms)
+    else
+        res := idx - 1 + (tt - ch.b.t.get(idx - 1)) / float(ch.ms)
+    res
+
+// Time at a fractional logical index (inside a bar, or projected on the bar grid beyond the last one).
+timeAt(Chart ch, float idx) =>
+    int res = 0
+    if idx <= 0
+        res := ch.b.t.get(0) + math.round(idx * ch.ms)
+    else if idx >= ch.last
+        res := ch.b.t.get(ch.last) + math.round((idx - ch.last) * ch.ms)
+    else
+        int k = math.floor(idx)
+        res := ch.b.t.get(k) + math.round((idx - k) * ch.ms)
+    res
+
+fmtP(float p) => str.tostring(p, format.mintick)
+
+// ───────────────────────────── SMC（smartMoney.ts）─────────────────────────────
+const color SMC_GREEN = #089981
+const color SMC_RED = #F23645
+const color SMC_BLUE = #2157f3
+const color FVG_BULL = #ff9800
+const color FVG_BEAR = #f0356b
+const int SMC_ATR_LENGTH = 200
+const int SMC_SWING_LENGTH = 50
+const int SMC_EQUAL_LENGTH = 3
+const float SMC_EQUAL_THRESHOLD = 0.1
+const int TRAP_REVERSAL_BARS = 3
+
+type SmcPivot
+    float current = na
+    float last = na
+    bool crossed = false
+    int barIndex = 0
+
+type SmcStruct
+    int fromIndex
+    int toIndex
+    float price
+    bool choch
+    bool bullish
+    bool internal
+
+type SmcEqual
+    int fromIndex
+    int toIndex
+    float fromPrice
+    float toPrice
+    bool isHigh
+
+type SmcBlock
+    int startIndex
+    float top
+    float bottom
+    bool bullish
+
+type SmcTrap
+    float level
+    int breakIndex
+    float extreme
+    bool bullish
+
+type SmcLevel
+    float price
+    int barIndex
+
+type SmcGap
+    int startIndex
+    float top
+    float bottom
+    bool bullish
+    float remTop
+    float remBottom
+    array<int> rIdx
+    array<float> rTop
+    array<float> rBot
+    int endIndex = -1
+    int anchorIndex = -1
+    int createdIndex = -1
+
+type Smc
+    Bars b
+    array<float> atr
+    array<float> maxSwing
+    array<float> minSwing
+    array<float> maxInternal
+    array<float> minInternal
+    array<float> maxEqual
+    array<float> minEqual
+    SmcPivot swingHigh
+    SmcPivot swingLow
+    SmcPivot internalHigh
+    SmcPivot internalLow
+    SmcPivot equalHigh
+    SmcPivot equalLow
+    int swingBias = 0
+    int internalBias = 0
+    array<SmcLevel> openHighs
+    array<SmcLevel> openLows
+    float tTop = na
+    float tBottom = na
+    int tTopIndex = 0
+    int tBottomIndex = 0
+    int tPivotIndex = 0
+    int swingLeg = 0
+    int swingPrev = -1
+    int internalLeg = 0
+    int internalPrev = -1
+    int equalLeg = 0
+    int equalPrev = -1
+    array<SmcStruct> structures
+    array<SmcEqual> equals
+    array<SmcBlock> blocks
+    array<SmcTrap> traps
+    array<SmcGap> gaps
+    array<SmcGap> openGaps
+    float deltaSum = 0.0
+
+// Rolling max (or min) of the last `w` values ending at each index (a monotonic deque).
+rolling(array<float> v, int w, bool isMax) =>
+    int n = v.size()
+    array<float> res = array.new<float>(n, na)
+    array<int> dq = array.new<int>()
+    int head = 0
+    int i = 0
+    while i < n
+        float x = v.get(i)
+        while dq.size() > head and (isMax ? v.get(dq.get(dq.size() - 1)) <= x : v.get(dq.get(dq.size() - 1)) >= x)
+            dq.pop()
+        dq.push(i)
+        if dq.get(head) <= i - w
+            head += 1
+        res.set(i, v.get(dq.get(head)))
+        i += 1
+    res
+
+newSmc(Bars b) =>
+    int n = b.t.size()
+    array<float> atr = array.new<float>(n, na)
+    float sum = 0.0
+    float value = na
+    int i = 0
+    while i < n
+        float pc = i > 0 ? b.c.get(i - 1) : b.c.get(i)
+        float tr = math.max(b.h.get(i) - b.l.get(i), math.abs(b.h.get(i) - pc), math.abs(b.l.get(i) - pc))
+        if i < SMC_ATR_LENGTH
+            sum += tr
+            if i == SMC_ATR_LENGTH - 1
+                value := sum / SMC_ATR_LENGTH
+                atr.set(i, value)
+        else
+            value := (value * (SMC_ATR_LENGTH - 1) + tr) / SMC_ATR_LENGTH
+            atr.set(i, value)
+        i += 1
+    Smc.new(b, atr, rolling(b.h, SMC_SWING_LENGTH, true), rolling(b.l, SMC_SWING_LENGTH, false), rolling(b.h, 5, true), rolling(b.l, 5, false), rolling(b.h, SMC_EQUAL_LENGTH, true), rolling(b.l, SMC_EQUAL_LENGTH, false), SmcPivot.new(), SmcPivot.new(), SmcPivot.new(), SmcPivot.new(), SmcPivot.new(), SmcPivot.new(), 0, 0, array.new<SmcLevel>(), array.new<SmcLevel>(), na, na, 0, 0, 0, 0, -1, 0, -1, 0, -1, array.new<SmcStruct>(), array.new<SmcEqual>(), array.new<SmcBlock>(), array.new<SmcTrap>(), array.new<SmcGap>(), array.new<SmcGap>(), 0.0)
+
+// kind: 0 swing, 1 internal, 2 equal
+smcStructureStep(Smc s, int kind, int index) =>
+    int sz = kind == 0 ? SMC_SWING_LENGTH : kind == 1 ? 5 : SMC_EQUAL_LENGTH
+    int leg = kind == 0 ? s.swingLeg : kind == 1 ? s.internalLeg : s.equalLeg
+    int prev = kind == 0 ? s.swingPrev : kind == 1 ? s.internalPrev : s.equalPrev
+    if index >= sz
+        float highest = kind == 0 ? s.maxSwing.get(index) : kind == 1 ? s.maxInternal.get(index) : s.maxEqual.get(index)
+        float lowest = kind == 0 ? s.minSwing.get(index) : kind == 1 ? s.minInternal.get(index) : s.minEqual.get(index)
+        if s.b.h.get(index - sz) > highest
+            leg := 0
+        else if s.b.l.get(index - sz) < lowest
+            leg := 1
+    int change = prev == -1 ? 0 : leg - prev
+    if kind == 0
+        s.swingLeg := leg
+        s.swingPrev := leg
+    else if kind == 1
+        s.internalLeg := leg
+        s.internalPrev := leg
+    else
+        s.equalLeg := leg
+        s.equalPrev := leg
+    if change != 0
+        int pivotIndex = index - sz
+        if change == 1
+            SmcPivot p = kind == 2 ? s.equalLow : kind == 1 ? s.internalLow : s.swingLow
+            float pl = s.b.l.get(pivotIndex)
+            if kind == 2 and not na(p.current) and not na(s.atr.get(index)) and math.abs(p.current - pl) < SMC_EQUAL_THRESHOLD * s.atr.get(index)
+                s.equals.push(SmcEqual.new(p.barIndex, pivotIndex, p.current, pl, false))
+            p.last := p.current
+            p.current := pl
+            p.crossed := false
+            p.barIndex := pivotIndex
+            if kind == 1
+                while s.openLows.size() > 0 and s.openLows.last().price >= p.current
+                    s.openLows.pop()
+                s.openLows.push(SmcLevel.new(p.current, pivotIndex))
+            if kind == 0
+                s.tBottom := p.current
+                s.tPivotIndex := p.barIndex
+                s.tBottomIndex := p.barIndex
+        else
+            SmcPivot p = kind == 2 ? s.equalHigh : kind == 1 ? s.internalHigh : s.swingHigh
+            float ph = s.b.h.get(pivotIndex)
+            if kind == 2 and not na(p.current) and not na(s.atr.get(index)) and math.abs(p.current - ph) < SMC_EQUAL_THRESHOLD * s.atr.get(index)
+                s.equals.push(SmcEqual.new(p.barIndex, pivotIndex, p.current, ph, true))
+            p.last := p.current
+            p.current := ph
+            p.crossed := false
+            p.barIndex := pivotIndex
+            if kind == 1
+                while s.openHighs.size() > 0 and s.openHighs.last().price <= p.current
+                    s.openHighs.pop()
+                s.openHighs.push(SmcLevel.new(p.current, pivotIndex))
+            if kind == 0
+                s.tTop := p.current
+                s.tPivotIndex := p.barIndex
+                s.tTopIndex := p.barIndex
+
+smcWatchTrap(Smc s, float level, int index, bool bullish) =>
+    bool seen = false
+    for tr in s.traps
+        if tr.level == level and tr.breakIndex == index
+            seen := true
+    if not seen
+        s.traps.push(SmcTrap.new(level, index, bullish ? s.b.l.get(index) : s.b.h.get(index), bullish))
+
+smcInternal(Smc s, int index) =>
+    float cl = s.b.c.get(index)
+    SmcLevel brokenHigh = na
+    while s.openHighs.size() > 0 and cl > s.openHighs.last().price
+        brokenHigh := s.openHighs.pop()
+    if not na(brokenHigh)
+        if not (brokenHigh.price == s.swingHigh.current and brokenHigh.barIndex == s.swingHigh.barIndex)
+            bool choch = s.internalBias == -1
+            s.internalBias := 1
+            s.structures.push(SmcStruct.new(brokenHigh.barIndex, index, brokenHigh.price, choch, true, true))
+            smcWatchTrap(s, brokenHigh.price, index, false)
+    SmcLevel brokenLow = na
+    while s.openLows.size() > 0 and cl < s.openLows.last().price
+        brokenLow := s.openLows.pop()
+    if not na(brokenLow)
+        if not (brokenLow.price == s.swingLow.current and brokenLow.barIndex == s.swingLow.barIndex)
+            bool choch = s.internalBias == 1
+            s.internalBias := -1
+            s.structures.push(SmcStruct.new(brokenLow.barIndex, index, brokenLow.price, choch, false, true))
+            smcWatchTrap(s, brokenLow.price, index, true)
+
+smcSwing(Smc s, int index) =>
+    float cl = s.b.c.get(index)
+    float pc = s.b.c.get(index - 1)
+    SmcPivot hp = s.swingHigh
+    if not na(hp.current) and cl > hp.current and pc <= hp.current and not hp.crossed
+        bool choch = s.swingBias == -1
+        hp.crossed := true
+        s.swingBias := 1
+        s.structures.push(SmcStruct.new(hp.barIndex, index, hp.current, choch, true, false))
+        smcWatchTrap(s, hp.current, index, false)
+    SmcPivot lp = s.swingLow
+    if not na(lp.current) and cl < lp.current and pc >= lp.current and not lp.crossed
+        bool choch = s.swingBias == 1
+        lp.crossed := true
+        s.swingBias := -1
+        s.structures.push(SmcStruct.new(lp.barIndex, index, lp.current, choch, false, false))
+        smcWatchTrap(s, lp.current, index, true)
+
+// Layered mitigation of one gap yb one candle: only the newly touched layer is recorded.
+gapMitigate(SmcGap g, int index, float hh, float ll) =>
+    if g.bullish
+        float nextTop = math.max(g.bottom, math.min(g.remTop, ll))
+        if nextTop < g.remTop
+            g.rIdx.push(index)
+            g.rTop.push(g.remTop)
+            g.rBot.push(nextTop)
+            g.remTop := nextTop
+    else
+        float nextBottom = math.min(g.top, math.max(g.remBottom, hh))
+        if nextBottom > g.remBottom
+            g.rIdx.push(index)
+            g.rTop.push(nextBottom)
+            g.rBot.push(g.remBottom)
+            g.remBottom := nextBottom
+    g.remTop <= g.remBottom
+
+smcSteps(Smc s, int fromI, int upto) =>
+    Bars b = s.b
+    int index = fromI
+    while index < upto
+        float hh = b.h.get(index)
+        float ll = b.l.get(index)
+        // updateTrailingExtremes(): stays na until the first swing pivot.
+        s.tTop := na(s.tTop) ? na : math.max(hh, s.tTop)
+        if not na(s.tTop) and s.tTop == hh
+            s.tTopIndex := index
+        s.tBottom := na(s.tBottom) ? na : math.min(ll, s.tBottom)
+        if not na(s.tBottom) and s.tBottom == ll
+            s.tBottomIndex := index
+        smcStructureStep(s, 0, index)
+        smcStructureStep(s, 1, index)
+        smcStructureStep(s, 2, index)
+        if index > 0
+            smcInternal(s, index)
+            smcSwing(s, index)
+        if s.openGaps.size() > 0
+            array<SmcGap> keep = array.new<SmcGap>()
+            for g in s.openGaps
+                if gapMitigate(g, index, hh, ll)
+                    g.endIndex := index
+                else
+                    keep.push(g)
+            s.openGaps := keep
+        if index >= 1
+            float mo = b.o.get(index - 1)
+            float mc = b.c.get(index - 1)
+            float barDelta = (mc - mo) / (mo * 100)
+            s.deltaSum += math.abs(barDelta)
+            if index >= 2
+                float fh = b.h.get(index - 2)
+                float fl = b.l.get(index - 2)
+                SmcGap g = na
+                if ll > fh and mc > fh and barDelta > 0
+                    g := SmcGap.new(index - 2, ll, fh, true, ll, fh, array.new<int>(), array.new<float>(), array.new<float>(), -1, index - 1)
+                else if hh < fl and mc < fl and -barDelta > 0
+                    g := SmcGap.new(index - 2, fl, hh, false, fl, hh, array.new<int>(), array.new<float>(), array.new<float>(), -1, index - 1)
+                if not na(g)
+                    s.gaps.push(g)
+                    s.openGaps.push(g)
+        // A zone disappears once price has come back through all of it.
+        if s.blocks.size() > 0
+            array<SmcBlock> keepB = array.new<SmcBlock>()
+            for bl in s.blocks
+                if bl.bullish ? not (ll <= bl.bottom) : not (hh >= bl.top)
+                    keepB.push(bl)
+            s.blocks := keepB
+        // Failed breaks: a close back across the broken level within TRAP_REVERSAL_BARS candles makes a zone.
+        if s.traps.size() > 0
+            array<SmcTrap> keepT = array.new<SmcTrap>()
+            float cl = b.c.get(index)
+            for tr in s.traps
+                bool keepIt = true
+                if index != tr.breakIndex
+                    bool made = false
+                    if tr.bullish
+                        tr.extreme := math.min(tr.extreme, ll)
+                        if cl > tr.level
+                            s.blocks.unshift(SmcBlock.new(tr.breakIndex, tr.level, tr.extreme, true))
+                            made := true
+                    else
+                        tr.extreme := math.max(tr.extreme, hh)
+                        if cl < tr.level
+                            s.blocks.unshift(SmcBlock.new(tr.breakIndex, tr.extreme, tr.level, false))
+                            made := true
+                    keepIt := made ? false : index - tr.breakIndex < TRAP_REVERSAL_BARS
+                if keepIt
+                    keepT.push(tr)
+            s.traps := keepT
+            while s.blocks.size() > 100
+                s.blocks.pop()
+        index += 1
+
+// Fair value gaps of a higher timeframe built fromI the chart's candles, in chart indexes (computeTimeframeGaps).
+smcTimeframeGaps(Bars b, int tfSecs, int barSecs) =>
+    array<SmcGap> gaps = array.new<SmcGap>()
+    int n = b.t.size()
+    if n >= 3 and barSecs > 0 and tfSecs > barSecs
+        int sz = tfSecs * 1000
+        array<float> bo = array.new<float>()
+        array<float> bh = array.new<float>()
+        array<float> bl = array.new<float>()
+        array<float> bc = array.new<float>()
+        array<int> bf = array.new<int>()
+        array<int> blast = array.new<int>()
+        int curKey = -1
+        int i = 0
+        while i < n
+            int key = math.floor(b.t.get(i) / float(sz))
+            int m = bo.size()
+            if key != curKey or m == 0
+                curKey := key
+                bo.push(b.o.get(i))
+                bh.push(b.h.get(i))
+                bl.push(b.l.get(i))
+                bc.push(b.c.get(i))
+                bf.push(i)
+                blast.push(i)
+            else
+                bh.set(m - 1, math.max(bh.get(m - 1), b.h.get(i)))
+                bl.set(m - 1, math.min(bl.get(m - 1), b.l.get(i)))
+                bc.set(m - 1, b.c.get(i))
+                blast.set(m - 1, i)
+            i += 1
+        int lastT = b.t.get(n - 1)
+        bool lastClosed = math.floor(lastT / float(sz)) * sz + sz <= lastT + barSecs * 1000
+        int closedCount = lastClosed ? bo.size() : bo.size() - 1
+        int k = 2
+        while k < closedCount
+            float top = na
+            float bottom = na
+            bool bull = false
+            if bl.get(k) > bh.get(k - 2) and bc.get(k - 1) > bh.get(k - 2)
+                top := bl.get(k)
+                bottom := bh.get(k - 2)
+                bull := true
+            else if bh.get(k) < bl.get(k - 2) and bc.get(k - 1) < bl.get(k - 2)
+                top := bl.get(k - 2)
+                bottom := bh.get(k)
+            if not na(top)
+                int anchor = bf.get(k - 1)
+                float best = -1.0
+                int ci = bf.get(k - 1)
+                while ci <= blast.get(k - 1)
+                    float ov = math.min(top, b.h.get(ci)) - math.max(bottom, b.l.get(ci))
+                    if ov > best
+                        best := ov
+                        anchor := ci
+                    ci += 1
+                gaps.push(SmcGap.new(anchor - 1, top, bottom, bull, top, bottom, array.new<int>(), array.new<float>(), array.new<float>(), -1, anchor, blast.get(k)))
+            k += 1
+        for g in gaps
+            int j = g.createdIndex + 1
+            while j < n
+                if gapMitigate(g, j, b.h.get(j), b.l.get(j))
+                    g.endIndex := j
+                    break
+                j += 1
+    gaps
+
+// Unfilled gaps whose remaining ranges overlap (same direction, anchors within maxApart bars) merge into one zone.
+type GapZone
+    bool bullish
+    int anchorIndex
+    float top
+    float bottom
+    array<float> lTop
+    array<float> lBot
+    array<int> lCount
+
+mergeGapZones(array<SmcGap> gaps, int maxApart) =>
+    array<SmcGap> openG = array.new<SmcGap>()
+    for g in gaps
+        if g.endIndex == -1 and g.remTop > g.remBottom
+            openG.push(g)
+    int n = openG.size()
+    array<int> parent = array.new<int>(n, 0)
+    int i = 0
+    while i < n
+        parent.set(i, i)
+        i += 1
+    i := 0
+    while i < n
+        int j = i + 1
+        while j < n
+            SmcGap a = openG.get(i)
+            SmcGap c = openG.get(j)
+            if a.bullish == c.bullish and math.abs(a.anchorIndex - c.anchorIndex) <= maxApart and math.min(a.remTop, c.remTop) >= math.max(a.remBottom, c.remBottom)
+                int ri = i
+                while parent.get(ri) != ri
+                    ri := parent.get(ri)
+                int rj = j
+                while parent.get(rj) != rj
+                    rj := parent.get(rj)
+                parent.set(ri, rj)
+            j += 1
+        i += 1
+    array<GapZone> zones = array.new<GapZone>()
+    array<int> roots = array.new<int>()
+    i := 0
+    while i < n
+        int r = i
+        while parent.get(r) != r
+            r := parent.get(r)
+        if not roots.includes(r)
+            roots.push(r)
+        i += 1
+    for r in roots
+        array<SmcGap> group = array.new<SmcGap>()
+        i := 0
+        while i < n
+            int rr = i
+            while parent.get(rr) != rr
+                rr := parent.get(rr)
+            if rr == r
+                group.push(openG.get(i))
+            i += 1
+        array<float> prices = array.new<float>()
+        int anchor = 2147483647
+        for g in group
+            if not prices.includes(g.remTop)
+                prices.push(g.remTop)
+            if not prices.includes(g.remBottom)
+                prices.push(g.remBottom)
+            anchor := math.min(anchor, g.anchorIndex)
+        prices.sort(order.descending)
+        GapZone z = GapZone.new(group.first().bullish, anchor, prices.first(), prices.last(), array.new<float>(), array.new<float>(), array.new<int>())
+        int p = 0
+        while p + 1 < prices.size()
+            float top = prices.get(p)
+            float bottom = prices.get(p + 1)
+            int cnt = 0
+            for g in group
+                if g.remTop >= top and g.remBottom <= bottom
+                    cnt += 1
+            if cnt > 0
+                z.lTop.push(top)
+                z.lBot.push(bottom)
+                z.lCount.push(cnt)
+            p += 1
+        zones.push(z)
+    zones
+
+// Trading day key: CME futures roll their session at 18:00 New York; everything else uses UTC days.
+dayKey(int tt, bool futures) =>
+    int res = 0
+    if futures
+        int d = math.floor(timestamp("UTC", year(tt, "America/New_York"), month(tt, "America/New_York"), dayofmonth(tt, "America/New_York"), 0, 0) / 86400000.0)
+        res := hour(tt, "America/New_York") >= 18 ? d + 1 : d
+    else
+        res := math.floor(tt / 86400000.0)
+    res
+
+nyMinute(int tt) => hour(tt, "America/New_York") * 60 + minute(tt, "America/New_York")
+
+// ───────────────────────────── MM（mm.ts）─────────────────────────────
+const color MM_COLOR = #1098ad
+const int MM_ATR_PERIOD = 20
+const float MM_MIN_LEG_ATR = 2.0
+const float MM_REACH_ATR = 0.25
+const float MM_MIN_BREAKOUT_RANGE_ATR = 1.0
+const float MM_MIN_BREAKOUT_BODY = 0.6
+const float MM_MIN_BREAKOUT_CLOSE = 0.67
+const float MM_BIG_BREAKOUT_ATR = 2.0
+const int MM_MAX_DURATION_MULTIPLE = 4
+const float MM_OVERSHOOT_ATR = 1.0
+const float MM_DOUBLE_BOTTOM_ATR = 1.0
+const float SPIKE_MIN_BODY = 0.5
+const float SPIKE_MIN_BODY_ATR = 0.5
+const float SPIKE_MIN_ATR = 3.0
+const int SPIKE_MM_MAX_BARS = 120
+
+// status: 0 pending, 1 live, 2 reached, 3 filled, 4 failed, 5 expired
+type MmCand
+    int index
+    float price
+    int base
+    float leftLow
+    int leftLowIndex
+
+type MmPat
+    int sign
+    int kind
+    int lIndex
+    float lPrice
+    int hIndex
+    float hPrice
+    int breakoutIndex
+    int confirmedIndex = -1
+    float target
+    float bodyTarget
+    int extIndex
+    float extPrice
+    int status = 0
+    int endIndex = -1
+    int bodyReachedIndex = -1
+    float atr
+    float prominence
+    bool dropped = false
+    MmCand origin
+    int limit = 0
+    bool reachedOnBreakout = false
+    int deadline = 0
+
+type MmSide
+    int sign
+    array<float> lows
+    array<int> tree
+    int sz
+    array<MmCand> stack
+    array<MmPat> running
+    array<MmPat> pending
+    array<MmCand> retryC
+    array<int> retryUntil
+    array<MmPat> watch
+
+type MmState
+    Bars b
+    array<float> atr
+    array<MmPat> patterns
+    MmSide up
+    MmSide dn
+
+treeBetter(array<float> vals, int a, int c) => a < 0 ? c : c < 0 ? a : vals.get(c) < vals.get(a) ? c : a
+
+newMmSide(Bars b, int sign) =>
+    int n = b.t.size()
+    array<float> lows = array.new<float>(n, 0.0)
+    int i = 0
+    while i < n
+        lows.set(i, sign > 0 ? b.l.get(i) : -b.h.get(i))
+        i += 1
+    int sz = 1
+    while sz < n
+        sz *= 2
+    array<int> tree = array.new<int>(2 * sz, -1)
+    i := 0
+    while i < n
+        tree.set(sz + i, i)
+        i += 1
+    int k = sz - 1
+    while k >= 1
+        tree.set(k, treeBetter(lows, tree.get(2 * k), tree.get(2 * k + 1)))
+        k -= 1
+    MmSide.new(sign, lows, tree, sz, array.new<MmCand>(), array.new<MmPat>(), array.new<MmPat>(), array.new<MmCand>(), array.new<int>(), array.new<MmPat>())
+
+// Index of the lowest (up-space) low in [fromI, upto] inclusive, earliest on ties; -1 when empty.
+mmLowest(MmSide sd, int fromI, int upto) =>
+    int best = -1
+    int lo = fromI + sd.sz
+    int hi = upto + sd.sz + 1
+    while lo < hi
+        if lo % 2 == 1
+            best := treeBetter(sd.lows, best, sd.tree.get(lo))
+            lo += 1
+        if hi % 2 == 1
+            hi -= 1
+            best := treeBetter(sd.lows, best, sd.tree.get(hi))
+        lo := math.floor(lo / 2.0)
+        hi := math.floor(hi / 2.0)
+    best
+
+newMm(Bars b) =>
+    MmState.new(b, atrValues(b, MM_ATR_PERIOD), array.new<MmPat>(), newMmSide(b, 1), newMmSide(b, -1))
+
+// A close beyond candidate c at bar i: 0 ok (an MM), 1 small (swing too small), 2 bar (breakout bar too weak).
+mmMeasure(MmState st, MmSide sd, MmCand c, int i) =>
+    Bars b = st.b
+    int sign = sd.sign
+    int res = 0
+    if i - c.index < 2
+        res := 1
+    else
+        int li = mmLowest(sd, c.base + 1, i - 1)
+        float unit = st.atr.get(c.index)
+        if c.leftLow < sd.lows.get(li) and sd.lows.get(li) - c.leftLow <= MM_DOUBLE_BOTTOM_ATR * unit
+            li := c.leftLowIndex
+        float lValue = sd.lows.get(li)
+        float level = c.price
+        float prominence = math.min(level - lValue, level - c.leftLow) / unit
+        if prominence < MM_MIN_LEG_ATR
+            res := 1
+        else
+            float rng = b.h.get(i) - b.l.get(i)
+            float closeAt = rng > 0 ? (sClose(b, sign, i) - sLow(b, sign, i)) / rng : 0.0
+            if rng < MM_MIN_BREAKOUT_RANGE_ATR * st.atr.get(i) or math.abs(b.c.get(i) - b.o.get(i)) < MM_MIN_BREAKOUT_BODY * rng or closeAt < MM_MIN_BREAKOUT_CLOSE
+                res := 2
+            else
+                float h = sHigh(b, sign, i)
+                float bodyH = sBodyHigh(b, sign, c.index)
+                float bodyL = sBodyLow(b, sign, li)
+                float target = level + (level - lValue)
+                float bodyTarget = bodyH + (bodyH - bodyL)
+                MmPat p = MmPat.new(sign, 0, li, sign * lValue, c.index, sign * level, i, -1, sign * target, sign * bodyTarget, i, sign * h, 0, -1, -1, unit, prominence, false, c)
+                st.patterns.push(p)
+                p.limit := i + MM_MAX_DURATION_MULTIPLE * math.max(1, i - li)
+                p.reachedOnBreakout := h >= target - MM_REACH_ATR * unit
+                if h >= bodyTarget - MM_REACH_ATR * unit
+                    p.bodyReachedIndex := i
+                p.deadline := i + (rng >= MM_BIG_BREAKOUT_ATR * st.atr.get(math.max(0, i - 1)) ? 2 : 1)
+                sd.pending.push(p)
+    res
+
+// A failed breakout means the range goes on: the new lows made yb the breakout take over the range's start.
+mmHandOn(MmState st, MmSide sd, MmPat p) =>
+    MmCand c = p.origin
+    if not na(c)
+        for s in sd.stack
+            if not (s.index < p.breakoutIndex or s.base <= c.base or s.price - c.price > 1.5 * MM_OVERSHOOT_ATR * st.atr.get(c.index))
+                s.base := c.base
+                s.leftLow := c.leftLow
+                s.leftLowIndex := c.leftLowIndex
+
+mmStep(MmState st, MmSide sd, int i) =>
+    Bars b = st.b
+    int sign = sd.sign
+    float h = sHigh(b, sign, i)
+    float l = sLow(b, sign, i)
+    float cl = sClose(b, sign, i)
+    // Breakouts waiting for follow-through.
+    if sd.pending.size() > 0
+        array<MmPat> keepP = array.new<MmPat>()
+        for p in sd.pending
+            if cl > sClose(b, sign, p.breakoutIndex)
+                p.confirmedIndex := i
+                if p.reachedOnBreakout
+                    p.status := 2
+                    p.endIndex := p.breakoutIndex
+                else
+                    p.status := 1
+                    sd.running.push(p)
+            else if i < p.deadline and cl > sign * p.hPrice
+                if h > sign * p.extPrice
+                    p.extIndex := i
+                    p.extPrice := sign * h
+                if h >= sign * p.target - MM_REACH_ATR * p.atr
+                    p.reachedOnBreakout := true
+                if p.bodyReachedIndex < 0 and h >= sign * p.bodyTarget - MM_REACH_ATR * p.atr
+                    p.bodyReachedIndex := i
+                keepP.push(p)
+            else
+                p.dropped := true
+                sd.watch.push(p)
+        sd.pending := keepP
+    if sd.watch.size() > 0
+        array<MmPat> keepW = array.new<MmPat>()
+        for p in sd.watch
+            if cl <= sign * p.hPrice
+                mmHandOn(st, sd, p)
+            else if i < p.limit and l >= sign * p.lPrice
+                keepW.push(p)
+        sd.watch := keepW
+    // Running MMs: reached, gap filled, L broken or expired.
+    if sd.running.size() > 0
+        array<MmPat> keepR = array.new<MmPat>()
+        for p in sd.running
+            float t = sign * p.target
+            float hp = sign * p.hPrice
+            float lp = sign * p.lPrice
+            if h > sign * p.extPrice
+                p.extIndex := i
+                p.extPrice := sign * h
+            if p.bodyReachedIndex < 0 and h >= sign * p.bodyTarget - MM_REACH_ATR * p.atr
+                p.bodyReachedIndex := i
+            int status = -1
+            if h >= t - MM_REACH_ATR * p.atr
+                status := 2
+            else if l < lp
+                status := 4
+            else if cl <= hp
+                status := 3
+            else if i >= p.limit
+                status := 5
+            if status == -1
+                keepR.push(p)
+            else
+                p.status := status
+                p.endIndex := i
+                if status == 3
+                    mmHandOn(st, sd, p)
+        sd.running := keepR
+    // A breakout that took a few bars: a weak first bar, then a bar closing further on.
+    if sd.retryC.size() > 0
+        array<MmCand> keepC = array.new<MmCand>()
+        array<int> keepU = array.new<int>()
+        int k = 0
+        while k < sd.retryC.size()
+            MmCand c = sd.retryC.get(k)
+            int untilI = sd.retryUntil.get(k)
+            bool keepIt = false
+            if i <= untilI and cl > c.price
+                if cl <= sClose(b, sign, i - 1)
+                    keepIt := true
+                else
+                    keepIt := mmMeasure(st, sd, c, i) == 2
+            if keepIt
+                keepC.push(c)
+                keepU.push(untilI)
+            k += 1
+        sd.retryC := keepC
+        sd.retryUntil := keepU
+    // Highs this bar goes above: broken when it closes beyond them, otherwise replaced yb this higher bar.
+    float reach = cl
+    MmCand failed = na
+    float rng = h - l
+    bool rejected = rng > 0 and (h - cl) / rng >= 0.5
+    while sd.stack.size() > 0 and sd.stack.last().price < h
+        MmCand c = sd.stack.pop()
+        if reach > c.price
+            if mmMeasure(st, sd, c, i) == 2
+                sd.retryC.push(c)
+                sd.retryUntil.push(i + 2)
+        else if rejected and h - c.price <= MM_OVERSHOOT_ATR * st.atr.get(c.index) and c.price - c.leftLow >= MM_MIN_LEG_ATR * st.atr.get(c.index)
+            failed := c
+    if not na(failed)
+        sd.stack.push(MmCand.new(i, h, failed.base, failed.leftLow, failed.leftLowIndex))
+    else if not (sd.stack.size() > 0 and sd.stack.last().price == h)
+        MmCand left = sd.stack.size() > 0 ? sd.stack.last() : na
+        int lli = mmLowest(sd, na(left) ? 0 : left.index + 1, i)
+        sd.stack.push(MmCand.new(i, h, i, sd.lows.get(lli), lli))
+
+mmSteps(MmState st, int fromI, int upto) =>
+    int i = fromI
+    while i < upto
+        mmStep(st, st.up, i)
+        mmStep(st, st.dn, i)
+        i += 1
+
+// 急速 MM: consecutive big trend bars, measured yb their body and yb their wick.
+detectSpikeMm(Bars b, array<float> atr, array<MmPat> out) =>
+    int n = b.t.size()
+    for sign in array.from(1, -1)
+        int i = 0
+        while i < n
+            float body0 = sClose(b, sign, i) - sOpen(b, sign, i)
+            bool big0 = body0 > 0 and body0 >= SPIKE_MIN_BODY * (b.h.get(i) - b.l.get(i)) and body0 >= SPIKE_MIN_BODY_ATR * atr.get(math.max(0, i - 1)) and (i == 0 or sClose(b, sign, i) > sClose(b, sign, i - 1))
+            if not big0
+                i += 1
+                continue
+            int first = i
+            while i + 1 < n
+                int j = i + 1
+                float bj = sClose(b, sign, j) - sOpen(b, sign, j)
+                bool bigJ = bj > 0 and bj >= SPIKE_MIN_BODY * (b.h.get(j) - b.l.get(j)) and bj >= SPIKE_MIN_BODY_ATR * atr.get(j - 1) and sClose(b, sign, j) > sClose(b, sign, j - 1)
+                if not bigJ
+                    break
+                i += 1
+            int last = i
+            i += 1
+            float unit = atr.get(math.max(0, first - 1))
+            if sClose(b, sign, last) - sOpen(b, sign, first) < SPIKE_MIN_ATR * unit
+                continue
+            int top = first
+            int k = first + 1
+            while k <= last
+                if sHigh(b, sign, k) > sHigh(b, sign, top)
+                    top := k
+                k += 1
+            float start = sLow(b, sign, first)
+            float end = sHigh(b, sign, top)
+            float target = end + (end - start)
+            float bodyTarget = sClose(b, sign, last) + (sClose(b, sign, last) - sOpen(b, sign, first))
+            MmPat p = MmPat.new(sign, 1, first, sign * start, top, sign * end, last, -1, sign * target, sign * bodyTarget, top, sign * end, 0, -1, -1, unit, (end - start) / unit)
+            out.push(p)
+            if last + 1 < n
+                p.confirmedIndex := last + 1
+                p.status := 1
+                k := last + 1
+                while k < n
+                    float hk = sHigh(b, sign, k)
+                    if hk > sign * p.extPrice
+                        p.extIndex := k
+                        p.extPrice := sign * hk
+                    if p.bodyReachedIndex < 0 and hk >= bodyTarget - MM_REACH_ATR * unit
+                        p.bodyReachedIndex := k
+                    int status = -1
+                    if hk >= target - MM_REACH_ATR * unit
+                        status := 2
+                    else if sClose(b, sign, k) < sOpen(b, sign, first)
+                        status := 4
+                    else if k - last >= SPIKE_MM_MAX_BARS
+                        status := 5
+                    if status != -1
+                        p.status := status
+                        p.endIndex := k
+                        break
+                    k += 1
+
+// ───────────────────────────── AB=CD（abcd.ts）─────────────────────────────
+const color ABCD_COLOR = #e03131
+const int AB_ATR_PERIOD = 20
+const int AB_MIN_PULLBACK_BARS = 2
+const float AB_MIN_PULLBACK_ATR = 1.0
+const int AB_SWING_BARS = 3
+const float AB_SHORT_ATR = 0.5
+const float AB_OVER_ATR = 0.5
+const float AB_PIN_ATR = 1.5
+const float AB_MAX_INNER_RETRACE = 0.618
+const int AB_MAX_DURATION_MULTIPLE = 3
+const float SC_MAX_RETRACE = 0.75
+const int SC_MAX_WAIT_BARS = 60
+const int SC_MAX_DURATION_MULTIPLE = 6
+
+// outcome: 0 none, 1 near, 2 short, 3 over
+type AbPat
+    int sign
+    int kind
+    int aIndex
+    float aPrice
+    int bIndex
+    float bPrice
+    int cIndex
+    float cPrice
+    float d = 0.0
+    float bodyD = 0.0
+    int eIndex = -1
+    float ePrice = na
+    int confirmedIndex = -1
+    int endIndex = -1
+    int outcome = 0
+    float atr
+    bool abandoned = false
+
+type AbForming
+    int position
+    float b
+    float c
+    int cIndex
+    AbPat pattern
+
+type AbTrack
+    AbPat pattern
+    float bcDepth
+    float extreme
+    float extremeClose
+    int pullbackBars
+    float pullbackLow
+    int limit
+
+type AbSide
+    int sign
+    array<AbForming> forming
+    array<AbTrack> opn
+
+type AbState
+    Bars b
+    array<float> atr
+    array<AbPat> patterns
+    array<int> pIndex
+    array<float> pPrice
+    array<bool> pHigh
+    bool rising = true
+    float extreme
+    int extremeIndex = 0
+    int backBars = 0
+    float back
+    int backIndex = 0
+    AbSide up
+    AbSide dn
+
+newAb(Bars b) =>
+    AbState st = AbState.new(b, atrValues(b, AB_ATR_PERIOD), array.new<AbPat>(), array.from(0), array.from(b.l.get(0)), array.from(false), true, b.h.get(0), 0, 0, INF, 0, AbSide.new(1, array.new<AbForming>(), array.new<AbTrack>()), AbSide.new(-1, array.new<AbForming>(), array.new<AbTrack>()))
+    st
+
+abClassify(AbTrack t, int sign) =>
+    float d = sign * t.pattern.d
+    float diff = t.extreme - d
+    float unit = t.pattern.atr
+    bool pin = diff <= AB_PIN_ATR * unit and t.extremeClose <= d
+    AbPat tp = t.pattern
+    tp.outcome := diff < -AB_SHORT_ATR * unit ? 2 : (diff <= AB_OVER_ATR * unit or pin) ? 1 : 3
+
+// Follow the running CD legs through bar i.
+abFollow(AbState st, AbSide sd, int i) =>
+    if sd.opn.size() > 0
+        Bars b = st.b
+        int sign = sd.sign
+        float h = sHigh(b, sign, i)
+        float l = sLow(b, sign, i)
+        array<AbTrack> keep = array.new<AbTrack>()
+        for t in sd.opn
+            if h > t.extreme
+                t.extreme := h
+                t.extremeClose := sign * b.c.get(i)
+                AbPat tp = t.pattern
+                tp.eIndex := i
+                tp.ePrice := sign * h
+                t.pullbackBars := 0
+                t.pullbackLow := INF
+            else
+                t.pullbackBars += 1
+                t.pullbackLow := math.min(t.pullbackLow, l)
+            abClassify(t, sign)
+            float depth = t.extreme - t.pullbackLow
+            bool pulledBack = t.pattern.outcome == 2 ? depth >= t.bcDepth : t.pullbackBars >= AB_MIN_PULLBACK_BARS and depth >= AB_MIN_PULLBACK_ATR * t.pattern.atr
+            if pulledBack or l < sign * t.pattern.cPrice or i >= t.limit
+                AbPat tp = t.pattern
+                tp.endIndex := i
+            else
+                keep.push(t)
+        sd.opn := keep
+
+// (Re)measure the pattern of a forming pullback: find A for the current C.
+abMeasure(AbState st, AbSide sd, AbForming f) =>
+    Bars b = st.b
+    int sign = sd.sign
+    float depth = f.b - f.c
+    int k = f.position - 1
+    while k >= 2
+        float top = sign * st.pPrice.get(k - 1)
+        float before = sign * st.pPrice.get(k - 2)
+        float vk = sign * st.pPrice.get(k)
+        float dip = top - vk
+        if not (before < vk and top < f.b and dip < depth and dip < AB_MAX_INNER_RETRACE * (top - before))
+            break
+        k -= 2
+    int bIndex = st.pIndex.get(f.position)
+    float unit = st.atr.get(bIndex)
+    if k < 0 or sign * st.pPrice.get(k) >= f.c
+        AbPat fp = f.pattern
+        if not na(fp)
+            fp.abandoned := true
+    else
+        int aIndex = st.pIndex.get(k)
+        float a = sign * st.pPrice.get(k)
+        if na(f.pattern)
+            f.pattern := AbPat.new(sign, 0, aIndex, sign * a, bIndex, sign * f.b, f.cIndex, sign * f.c, 0.0, 0.0, -1, na, -1, -1, 0, unit)
+            st.patterns.push(f.pattern)
+        AbPat fp = f.pattern
+        if not na(fp)
+            fp.aIndex := aIndex
+            fp.aPrice := sign * a
+            fp.cIndex := f.cIndex
+            fp.cPrice := sign * f.c
+            fp.abandoned := false
+        fp := f.pattern
+        fp.d := sign * (f.c + (f.b - a))
+        fp.bodyD := sign * (sBodyLow(b, sign, f.cIndex) + (sBodyHigh(b, sign, bIndex) - sBodyLow(b, sign, aIndex)))
+    bIndex
+
+// Pullbacks under way: a new low moves C; price beyond B makes C final and starts the CD leg.
+abAdvance(AbState st, AbSide sd, int i) =>
+    if sd.forming.size() > 0
+        Bars b = st.b
+        int sign = sd.sign
+        float h = sHigh(b, sign, i)
+        float l = sLow(b, sign, i)
+        array<AbForming> keep = array.new<AbForming>()
+        for f in sd.forming
+            if h > f.b
+                AbPat p = f.pattern
+                if not na(p)
+                    if not p.abandoned
+                        p.confirmedIndex := i
+                        p.eIndex := i
+                        p.ePrice := sign * h
+                        AbTrack t = AbTrack.new(p, f.b - f.c, h, sign * b.c.get(i), 0, INF, i + AB_MAX_DURATION_MULTIPLE * math.max(1, p.cIndex - p.aIndex))
+                        abClassify(t, sign)
+                        sd.opn.push(t)
+            else
+                if l < f.c
+                    f.c := l
+                    f.cIndex := i
+                    abMeasure(st, sd, f)
+                keep.push(f)
+        sd.forming := keep
+
+// Confirm the running extreme as a pivot; back / backIndex are the furthest price against it so far.
+abConfirmExtreme(AbState st) =>
+    st.pIndex.push(st.extremeIndex)
+    st.pPrice.push(st.extreme)
+    st.pHigh.push(st.rising)
+    AbSide sd = st.rising ? st.up : st.dn
+    AbForming f = AbForming.new(st.pIndex.size() - 1, sd.sign * st.extreme, sd.sign * st.back, st.backIndex, na)
+    sd.forming.push(f)
+    abMeasure(st, sd, f)
+
+abSteps(AbState st, int fromI, int upto) =>
+    Bars b = st.b
+    int i = math.max(1, fromI)
+    while i < upto
+        abFollow(st, st.up, i)
+        abAdvance(st, st.up, i)
+        abFollow(st, st.dn, i)
+        abAdvance(st, st.dn, i)
+        float hh = b.h.get(i)
+        float ll = b.l.get(i)
+        int lastPos = st.pIndex.size() - 1
+        float lastPrice = st.pPrice.get(lastPos)
+        if st.rising ? ll < lastPrice : hh > lastPrice
+            float breakPrice = st.rising ? ll : hh
+            if st.extremeIndex != i and math.abs(st.extreme - lastPrice) >= AB_MIN_PULLBACK_ATR * st.atr.get(st.extremeIndex)
+                st.back := breakPrice
+                st.backIndex := i
+                abConfirmExtreme(st)
+                st.rising := not st.rising
+            else
+                st.pIndex.set(lastPos, i)
+                st.pPrice.set(lastPos, breakPrice)
+            st.extreme := st.rising ? hh : ll
+            st.extremeIndex := i
+            st.backBars := 0
+            st.back := st.rising ? INF : -INF
+        else if st.rising ? hh > st.extreme : ll < st.extreme
+            st.extreme := st.rising ? hh : ll
+            st.extremeIndex := i
+            st.backBars := 0
+            st.back := st.rising ? INF : -INF
+        else
+            st.backBars += 1
+            if st.rising ? ll < st.back : hh > st.back
+                st.back := st.rising ? ll : hh
+                st.backIndex := i
+            if not (st.backBars < AB_MIN_PULLBACK_BARS or math.abs(st.extreme - st.back) < AB_MIN_PULLBACK_ATR * st.atr.get(st.extremeIndex))
+                abConfirmExtreme(st)
+                st.rising := not st.rising
+                st.extreme := st.back
+                st.extremeIndex := st.backIndex
+                st.backBars := i - st.backIndex
+                st.back := st.rising ? INF : -INF
+                int j = st.backIndex + 1
+                while j <= i
+                    if st.rising ? b.l.get(j) < st.back : b.h.get(j) > st.back
+                        st.back := st.rising ? b.l.get(j) : b.h.get(j)
+                        st.backIndex := j
+                    j += 1
+        i += 1
+
+// A, B and C must be clear swings: the extreme of the bars around them.
+abClear(Bars b, int index, float price, bool isHi, int untilI) =>
+    bool ok = true
+    int j = math.max(0, index - AB_SWING_BARS)
+    int stop = math.min(untilI, index + AB_SWING_BARS)
+    while j <= stop and ok
+        if j != index and (isHi ? b.h.get(j) > price : b.l.get(j) < price)
+            ok := false
+        j += 1
+    ok
+
+abFinish(AbState st) =>
+    Bars b = st.b
+    int n = b.t.size()
+    array<AbPat> res = array.new<AbPat>()
+    for p in st.patterns
+        bool up = p.sign > 0
+        int untilI = p.confirmedIndex >= 0 ? p.confirmedIndex - 1 : n - 1
+        if p.abandoned or (abClear(b, p.aIndex, p.aPrice, not up, n - 1) and abClear(b, p.bIndex, p.bPrice, up, untilI) and abClear(b, p.cIndex, p.cPrice, not up, untilI))
+            res.push(p)
+    res
+
+// Spike and channel AB=CD (急速转通道).
+detectSpikeChannel(Bars b, array<float> atr) =>
+    int n = b.t.size()
+    array<AbPat> out = array.new<AbPat>()
+    for sign in array.from(1, -1)
+        int i = 0
+        while i < n
+            float body0 = sClose(b, sign, i) - sOpen(b, sign, i)
+            bool big0 = body0 > 0 and body0 >= SPIKE_MIN_BODY * (b.h.get(i) - b.l.get(i)) and body0 >= SPIKE_MIN_BODY_ATR * atr.get(math.max(0, i - 1)) and (i == 0 or sClose(b, sign, i) > sClose(b, sign, i - 1))
+            if not big0
+                i += 1
+                continue
+            int first = i
+            while i + 1 < n
+                int j = i + 1
+                float bj = sClose(b, sign, j) - sOpen(b, sign, j)
+                bool bigJ = bj > 0 and bj >= SPIKE_MIN_BODY * (b.h.get(j) - b.l.get(j)) and bj >= SPIKE_MIN_BODY_ATR * atr.get(j - 1) and sClose(b, sign, j) > sClose(b, sign, j - 1)
+                if not bigJ
+                    break
+                i += 1
+            int last = i
+            i += 1
+            float unit = atr.get(math.max(0, first - 1))
+            if sClose(b, sign, last) - sOpen(b, sign, first) < SPIKE_MIN_ATR * unit
+                continue
+            int top = first
+            int k = first + 1
+            while k <= last
+                if sHigh(b, sign, k) > sHigh(b, sign, top)
+                    top := k
+                k += 1
+            float a = sLow(b, sign, first)
+            float bb = sHigh(b, sign, top)
+            float sz = bb - a
+            int cIndex = -1
+            float cValue = INF
+            int confirmed = -1
+            bool abandoned = false
+            k := last + 1
+            while k < n
+                if sHigh(b, sign, k) > bb and cIndex >= 0
+                    confirmed := k
+                    break
+                if sLow(b, sign, k) < cValue
+                    cValue := sLow(b, sign, k)
+                    cIndex := k
+                if bb - cValue > SC_MAX_RETRACE * sz or cValue <= a or k - last >= SC_MAX_WAIT_BARS
+                    abandoned := true
+                    break
+                k += 1
+            if cIndex < 0 or abandoned
+                continue
+            float d = cValue + sz
+            AbPat p = AbPat.new(sign, 1, first, sign * a, top, sign * bb, cIndex, sign * cValue, sign * d, sign * (sBodyLow(b, sign, cIndex) + (sBodyHigh(b, sign, top) - sBodyLow(b, sign, first))), -1, na, confirmed, -1, 0, unit)
+            out.push(p)
+            if confirmed >= 0
+                int limit = confirmed + SC_MAX_DURATION_MULTIPLE * math.max(1, cIndex - first)
+                float ext = -INF
+                int extIndex = confirmed
+                k := confirmed
+                while k < n
+                    if sHigh(b, sign, k) > ext
+                        ext := sHigh(b, sign, k)
+                        extIndex := k
+                    p.eIndex := extIndex
+                    p.ePrice := sign * ext
+                    if ext > d + AB_OVER_ATR * unit
+                        p.outcome := 3
+                        p.endIndex := k
+                        break
+                    p.outcome := ext >= d - AB_SHORT_ATR * unit ? 1 : 2
+                    if p.outcome == 1
+                        p.endIndex := k
+                        break
+                    if sClose(b, sign, k) < cValue or k >= limit
+                        p.endIndex := k
+                        break
+                    k += 1
+    out
+
+// ───────────────────────────── 趋势线（autoTrendlines.ts + trendlines.ts）─────────────────────────────
+const color TL_COLOR = #2962ff
+
+// kind: 0 support, 1 resistance, 2 flat; source: 0 trendlines, 1 detector, 2 pairs
+type TLine
+    int source
+    int kind
+    int x1
+    float y1
+    int x2
+    float y2
+    int endX
+    float endY
+    bool extendRight
+    bool major
+    int touches
+    bool confirmed
+    bool large = false
+    int base = 0
+    float score = 0.0
+    float atr = 0.0
+    int broken = -1
+
+type Piv
+    array<int> pos
+    array<float> price
+
+// Wilder ATR (Pine ta.atr); na until the period is filled. Over b[off ..].
+tlAtr(Bars b, int off, int period) =>
+    int n = b.t.size() - off
+    array<float> res = array.new<float>(n, na)
+    float sum = 0.0
+    float value = 0.0
+    int i = 0
+    while i < n
+        int g = off + i
+        float rng = i == 0 ? b.h.get(g) - b.l.get(g) : math.max(b.h.get(g) - b.l.get(g), math.abs(b.h.get(g) - b.c.get(g - 1)), math.abs(b.l.get(g) - b.c.get(g - 1)))
+        if i < period
+            sum += rng
+            if i == period - 1
+                value := sum / period
+                res.set(i, value)
+        else
+            value := (value * (period - 1) + rng) / period
+            res.set(i, value)
+        i += 1
+    res
+
+// ta.pivothigh / ta.pivotlow; a pause in the tape (session break) cuts the left side. Positions relative to off.
+tlPivots(Bars b, int off, int left, int right, bool isHi, int fromI) =>
+    int n = b.t.size() - off
+    array<int> pos = array.new<int>()
+    array<float> pr = array.new<float>()
+    array<int> diffs = array.new<int>()
+    int i = 1
+    while i < math.min(n, 201)
+        diffs.push(b.t.get(off + i) - b.t.get(off + i - 1))
+        i += 1
+    diffs.sort(order.ascending)
+    float med = diffs.size() > 0 ? diffs.get(math.floor(diffs.size() / 2.0)) : 0.0
+    float gap = math.max(1.5 * med, 1800000.0)
+    i := math.max(left, fromI)
+    while i < n - right
+        float v = isHi ? b.h.get(off + i) : b.l.get(off + i)
+        bool ok = true
+        int k = i - 1
+        while k >= i - left and ok
+            if b.t.get(off + k + 1) - b.t.get(off + k) > gap
+                break
+            ok := isHi ? b.h.get(off + k) <= v : b.l.get(off + k) >= v
+            k -= 1
+        k := i + 1
+        while k <= i + right and ok
+            ok := isHi ? b.h.get(off + k) < v : b.l.get(off + k) > v
+            k += 1
+        if ok
+            pos.push(i)
+            pr.push(v)
+        i += 1
+    Piv.new(pos, pr)
+
+tlExtraTouches(Piv list, int x1, float y1, int x2, float y2, int end, array<float> atrV) =>
+    float slope = (y2 - y1) / (x2 - x1)
+    int count = 0
+    int k = 0
+    while k < list.pos.size()
+        int p = list.pos.get(k)
+        if not (p <= x1 or p == x2 or p > end)
+            float pa = atrV.get(p)
+            if not na(pa) and math.abs(list.price.get(k) - (y1 + slope * (p - x1))) <= 0.5 * pa
+                count += 1
+        k += 1
+    count
+
+// First bar of the first run of `bars` closes beyond the line after its second anchor, or -1.
+tlBreakout(Bars b, int off, bool support, int x1, float y1, int x2, float y2, int bars) =>
+    int n = b.t.size() - off
+    float slope = (y2 - y1) / (x2 - x1)
+    int streak = 0
+    int start = -1
+    int res = -1
+    int x = x2 + 1
+    while x < n
+        float lv = y1 + slope * (x - x1)
+        float cl = b.c.get(off + x)
+        bool outside = support ? cl < lv : cl > lv
+        if outside
+            if streak == 0
+                start := x
+            streak += 1
+            if streak >= bars
+                res := start
+                break
+        else
+            streak := 0
+            start := -1
+        x += 1
+    res
+
+tlTail(int total, int analysisBars) =>
+    int off = math.max(0, total - analysisBars - 200)
+    [off, math.max(0, total - 1 - analysisBars - off)]
+
+// Auto Trendlines (analysisBars 5000, large 25/25 ×5 ATR, small 5/5 ×2 ATR, breakout 3 bars).
+tlAddCandidates(Bars b, int off, array<TLine> cands, array<float> atr14, bool support, bool large, Piv list, Piv touchP, int last) =>
+    int m = list.pos.size()
+    int i = math.max(0, m - 80)
+    while i < m
+        int j = i + 1
+        while j <= math.min(m - 1, i + 6)
+            int ap = list.pos.get(i)
+            float ay = list.price.get(i)
+            int bp = list.pos.get(j)
+            float yb = list.price.get(j)
+            float atrAt = atr14.get(ap)
+            if bp > ap and not na(atrAt) and atrAt > 0 and math.abs(yb - ay) >= atrAt * (large ? 5.0 : 2.0)
+                float slope = (yb - ay) / (bp - ap)
+                int broken = tlBreakout(b, off, support, ap, ay, bp, yb, 3)
+                int endX = bp
+                float endY = yb
+                bool ext = false
+                if broken >= 0
+                    endX := broken
+                    endY := ay + slope * (broken - ap)
+                else if last + 1 - bp <= 2 * (bp - ap)
+                    endX := last + 1
+                    endY := ay + slope * (endX - ap)
+                    ext := true
+                bool confirmed = tlExtraTouches(touchP, ap, ay, bp, yb, endX, atr14) > 0
+                int touches = 0
+                int k = 0
+                while k < touchP.pos.size()
+                    int pp = touchP.pos.get(k)
+                    if pp >= ap and pp <= endX
+                        float pa = atr14.get(pp)
+                        if not na(pa) and math.abs(touchP.price.get(k) - (ay + slope * (pp - ap))) <= 0.5 * pa
+                            touches += 1
+                    k += 1
+                cands.push(TLine.new(0, support ? 0 : 1, ap, ay, bp, yb, endX, endY, ext, large, touches, confirmed, large, bp - ap, touches * 1e7 + (endX - ap) * 1e3 + math.abs(yb - ay) / atrAt, atrAt))
+            j += 1
+        i += 1
+
+computeAutoTrendlines(Bars b) =>
+    [off, oldest] = tlTail(b.t.size(), 5000)
+    int last = b.t.size() - off - 1
+    array<TLine> out = array.new<TLine>()
+    if last >= 20
+        array<float> atr14 = tlAtr(b, off, 14)
+        Piv touchHigh = tlPivots(b, off, 3, 3, true, oldest)
+        Piv touchLow = tlPivots(b, off, 3, 3, false, oldest)
+        array<TLine> cands = array.new<TLine>()
+        tlAddCandidates(b, off, cands, atr14, false, true, tlPivots(b, off, 25, 25, true, oldest), touchHigh, last)
+        tlAddCandidates(b, off, cands, atr14, true, true, tlPivots(b, off, 25, 25, false, oldest), touchLow, last)
+        tlAddCandidates(b, off, cands, atr14, false, false, tlPivots(b, off, 5, 5, true, oldest), touchHigh, last)
+        tlAddCandidates(b, off, cands, atr14, true, false, tlPivots(b, off, 5, 5, false, oldest), touchLow, last)
+        // Best score first; drop a line that shares its first anchor with, or runs alongside, a better one.
+        array<float> scores = array.new<float>()
+        for c in cands
+            scores.push(-c.score)
+        array<int> ord = scores.sort_indices(order.ascending)
+        array<TLine> selected = array.new<TLine>()
+        for oi in ord
+            if selected.size() >= 80
+                break
+            TLine best = cands.get(oi)
+            float slopeBest = (best.y2 - best.y1) / math.max(1, best.x2 - best.x1)
+            bool reject = false
+            for kept in selected
+                if kept.kind == best.kind and not reject
+                    if kept.large == best.large and kept.x1 == best.x1
+                        reject := true
+                    else
+                        int lft = math.max(best.x1, kept.x1)
+                        int rgt = math.min(best.x2, kept.x2)
+                        if rgt > lft
+                            float slopeKept = (kept.y2 - kept.y1) / math.max(1, kept.x2 - kept.x1)
+                            float gp = math.abs(best.y1 + slopeBest * (lft - best.x1) - (kept.y1 + slopeKept * (lft - kept.x1)))
+                            if (rgt - lft) / float(math.max(1, best.base, kept.base)) > 0.3 and gp < 2.5 * math.max(best.atr, kept.atr)
+                                reject := true
+            if not reject
+                selected.push(best)
+        for s in selected
+            out.push(TLine.new(0, s.kind, s.x1 + off, s.y1, s.x2 + off, s.y2, s.endX + off, s.endY, s.extendRight, s.major, s.touches, s.confirmed))
+    out
+
+tlCountTouches(Bars b, int off, int kind, int x1, float y1, int x2, float y2, int broken, int last, array<float> atrV) =>
+    float slope = (y2 - y1) / (x2 - x1)
+    int end = broken >= 0 ? broken : last
+    int touches = 0
+    int x = x1
+    while x <= end
+        float p = kind == 0 ? b.l.get(off + x) : kind == 1 ? b.h.get(off + x) : b.c.get(off + x)
+        float av = atrV.get(x)
+        if not na(av) and math.abs(p - (y1 + slope * (x - x1))) <= 0.5 * av
+            touches += 1
+        x += 1
+    touches
+
+// Auto Trend Detector (ATR 30, pivots 10/10, breakout 2 bars, flat 1.5% ATR).
+computeAutoTrendDetector(Bars b) =>
+    [off, oldest] = tlTail(b.t.size(), 5000)
+    int last = b.t.size() - off - 1
+    array<TLine> out = array.new<TLine>()
+    if last >= 30
+        array<float> atrV = tlAtr(b, off, 30)
+        Piv mainHigh = tlPivots(b, off, 10, 10, true, oldest)
+        Piv mainLow = tlPivots(b, off, 10, 10, false, oldest)
+        Piv smallHigh = tlPivots(b, off, 5, 5, true, oldest)
+        Piv smallLow = tlPivots(b, off, 5, 5, false, oldest)
+        // Alternating isHi / low sequence: of two highs (lows) in a row only the more extreme stays.
+        array<int> altPos = array.new<int>()
+        array<float> altPrice = array.new<float>()
+        array<bool> altHigh = array.new<bool>()
+        int hi = 0
+        int lo = 0
+        while hi < mainHigh.pos.size() or lo < mainLow.pos.size()
+            bool takeHigh = lo >= mainLow.pos.size() or (hi < mainHigh.pos.size() and mainHigh.pos.get(hi) <= mainLow.pos.get(lo))
+            int pp = takeHigh ? mainHigh.pos.get(hi) : mainLow.pos.get(lo)
+            float pv = takeHigh ? mainHigh.price.get(hi) : mainLow.price.get(lo)
+            if takeHigh
+                hi += 1
+            else
+                lo += 1
+            int m = altPos.size()
+            if m == 0
+                altPos.push(pp)
+                altPrice.push(pv)
+                altHigh.push(takeHigh)
+            else if altHigh.get(m - 1) == takeHigh
+                if takeHigh ? pv >= altPrice.get(m - 1) : pv <= altPrice.get(m - 1)
+                    altPos.set(m - 1, pp)
+                    altPrice.set(m - 1, pv)
+            else if pp != altPos.get(m - 1)
+                altPos.push(pp)
+                altPrice.push(pv)
+                altHigh.push(takeHigh)
+        array<TLine> cands = array.new<TLine>()
+        int minBase = 2 * 10 + 2 + 4
+        for isHi in array.from(true, false)
+            array<int> sp = array.new<int>()
+            array<float> sv = array.new<float>()
+            int k = 0
+            while k < altPos.size()
+                if altHigh.get(k) == isHi
+                    sp.push(altPos.get(k))
+                    sv.push(altPrice.get(k))
+                k += 1
+            int i = 0
+            while i + 1 < sp.size()
+                int ap = sp.get(i)
+                float ay = sv.get(i)
+                int bp = sp.get(i + 1)
+                float yb = sv.get(i + 1)
+                float atr1 = atrV.get(ap)
+                if bp > ap and not na(atr1) and atr1 > 0
+                    int kind = math.abs(yb - ay) / atr1 * 100 < 1.5 ? 2 : isHi ? 1 : 0
+                    int broken = kind == 2 ? -1 : tlBreakout(b, off, kind == 0, ap, ay, bp, yb, 2)
+                    int survival = broken >= 0 ? broken - bp : last - bp
+                    if not (broken >= 0 and broken <= bp + 2) and not (bp - ap < minBase or survival < 10)
+                        int touches = tlCountTouches(b, off, kind, ap, ay, bp, yb, broken, last, atrV)
+                        bool confirmed = tlExtraTouches(isHi ? smallHigh : smallLow, ap, ay, bp, yb, broken >= 0 ? broken : last, atrV) > 0
+                        cands.push(TLine.new(1, kind, ap, ay, bp, yb, 0, 0.0, false, false, touches, confirmed, false, 0, (broken < 0 ? 1e12 : 0) + touches * 1e7 + survival * 1e3 + (bp - ap), 0.0, broken))
+                i += 1
+        // Projection: the most extreme of the last three main pivots joined to the first later small pivot that still holds.
+        for isHi in array.from(true, false)
+            Piv main = isHi ? mainHigh : mainLow
+            Piv small = isHi ? smallHigh : smallLow
+            if main.pos.size() > 0 and small.pos.size() >= 2
+                int fi = math.max(0, main.pos.size() - 3)
+                int k = fi + 1
+                while k < main.pos.size()
+                    if isHi ? main.price.get(k) >= main.price.get(fi) : main.price.get(k) <= main.price.get(fi)
+                        fi := k
+                    k += 1
+                int fp = main.pos.get(fi)
+                float fy = main.price.get(fi)
+                float firstAtr = atrV.get(fp)
+                if not na(firstAtr) and firstAtr > 0
+                    k := 0
+                    while k < small.pos.size()
+                        int sp2 = small.pos.get(k)
+                        float sy = small.price.get(k)
+                        bool directional = isHi ? sy < fy : sy > fy
+                        if not (sp2 <= fp or not directional or math.abs(sy - fy) / firstAtr * 100 < 1.5)
+                            int kind = isHi ? 1 : 0
+                            if tlBreakout(b, off, not isHi, fp, fy, sp2, sy, 2) < 0
+                                int touches = tlCountTouches(b, off, kind, fp, fy, sp2, sy, -1, last, atrV)
+                                bool confirmed = tlExtraTouches(small, fp, fy, sp2, sy, last, atrV) > 0
+                                cands.push(TLine.new(1, kind, fp, fy, sp2, sy, 0, 0.0, false, false, touches, confirmed, false, 0, 1e12 + 1e11 + touches * 1e7 + (last - sp2) * 1e3 + (sp2 - fp), 0.0, -1))
+                                break
+                        k += 1
+        // One line per first anchor (the best); the best of all is the active line.
+        array<TLine> kept = array.new<TLine>()
+        int i = 0
+        while i < cands.size()
+            TLine c = cands.get(i)
+            bool beaten = false
+            int j = 0
+            while j < cands.size() and not beaten
+                TLine o = cands.get(j)
+                if i != j and o.x1 == c.x1 and (o.score > c.score or (o.score == c.score and j < i))
+                    beaten := true
+                j += 1
+            if not beaten
+                kept.push(c)
+            i += 1
+        TLine active = na
+        for c in kept
+            if na(active) or c.score > active.score
+                active := c
+        int cnt = 0
+        for c in kept
+            if cnt < 60
+                float slope = (c.y2 - c.y1) / (c.x2 - c.x1)
+                int endX = c.broken >= 0 ? c.x2 : last + 1
+                out.push(TLine.new(1, c.kind, c.x1 + off, c.y1, c.x2 + off, c.y2, endX + off, c.y1 + slope * (endX - c.x1), c.broken < 0, false, c.touches, c.confirmed))
+            cnt += 1
+    out
+
+// Hand-drawn style lines: each swing isHi (low) joined to every later one it can "see".
+computePivotPairLines(Bars b) =>
+    [off, oldest] = tlTail(b.t.size(), 3000)
+    int last = b.t.size() - off - 1
+    array<TLine> out = array.new<TLine>()
+    if last >= 12
+        for isHi in array.from(true, false)
+            Piv list = tlPivots(b, off, 5, 5, isHi, oldest)
+            int i = 0
+            while i < list.pos.size()
+                int ap = list.pos.get(i)
+                float ay = list.price.get(i)
+                float bound = isHi ? -INF : INF
+                int k = ap + 1
+                int j = i + 1
+                while j < list.pos.size()
+                    int bp = list.pos.get(j)
+                    float yb = list.price.get(j)
+                    if bp - ap > 600
+                        break
+                    while k < bp
+                        float sb = ((isHi ? b.h.get(off + k) : b.l.get(off + k)) - ay) / (k - ap)
+                        bound := isHi ? math.max(bound, sb) : math.min(bound, sb)
+                        k += 1
+                    if bp - ap >= 3
+                        float slope = (yb - ay) / (bp - ap)
+                        if not (isHi ? slope < bound - 1e-12 : slope > bound + 1e-12)
+                            int broken = tlBreakout(b, off, not isHi, ap, ay, bp, yb, 2)
+                            int endX = broken >= 0 ? broken : last + 1
+                            out.push(TLine.new(2, isHi ? 1 : 0, ap + off, ay, bp + off, yb, endX + off, ay + slope * (endX - ap), broken < 0, false, 2, false))
+                    j += 1
+                i += 1
+    out
+
+// The trendlines worth drawing (selectTrendlines): in play, clean between the anchors, solid when touched a third time.
+selectTrendlines(Bars b, bool near) =>
+    int n = b.t.size()
+    array<TLine> all = array.new<TLine>()
+    array<string> seen = array.new<string>()
+    array<TLine> part = computeAutoTrendlines(b)
+    part.concat(computeAutoTrendDetector(b))
+    part.concat(computePivotPairLines(b))
+    for ln in part
+        string key = str.tostring(ln.x1) + ":" + str.tostring(ln.x2)
+        if not seen.includes(key)
+            seen.push(key)
+            all.push(ln)
+    // ATR-like average range (14).
+    array<float> rng = array.new<float>(n, 0.0)
+    float avg = 0.0
+    int i = 0
+    while i < n
+        float prev = i > 0 ? b.c.get(i - 1) : b.c.get(i)
+        float tr = math.max(b.h.get(i) - b.l.get(i), math.abs(b.h.get(i) - prev), math.abs(b.l.get(i) - prev))
+        avg := i < 14 ? (avg * i + tr) / (i + 1) : (avg * 13 + tr) / 14
+        rng.set(i, avg)
+        i += 1
+    int lastIndex = n - 1
+    array<TLine> live = array.new<TLine>()
+    for ln in all
+        if ln.extendRight or ln.endX >= lastIndex - 3
+            float slope = (ln.y2 - ln.y1) / (ln.x2 - ln.x1)
+            bool isHi = ln.kind == 1 or (ln.kind == 2 and ln.y1 >= b.h.get(ln.x1) - 1e-9)
+            bool clean = true
+            int x = ln.x1 + 1
+            while x < ln.x2 and x < n and clean
+                float v = ln.y1 + slope * (x - ln.x1)
+                float eps = 1e-9 * math.abs(v)
+                if isHi ? b.h.get(x) > v + eps : b.l.get(x) < v - eps
+                    clean := false
+                x += 1
+            if clean
+                ln.extendRight := true
+                live.push(ln)
+    array<TLine> chosen = array.new<TLine>()
+    if near
+        float tol = 2 * rng.get(lastIndex)
+        float cl = b.c.get(lastIndex)
+        array<TLine> above = array.new<TLine>()
+        array<float> aboveD = array.new<float>()
+        array<TLine> below = array.new<TLine>()
+        array<float> belowD = array.new<float>()
+        for ln in live
+            float v = ln.y1 + (ln.y2 - ln.y1) / (ln.x2 - ln.x1) * (lastIndex - ln.x1)
+            if v >= b.l.get(lastIndex) - tol and v <= b.h.get(lastIndex) + tol
+                if v >= cl
+                    above.push(ln)
+                    aboveD.push(math.abs(v - cl))
+                else
+                    below.push(ln)
+                    belowD.push(math.abs(v - cl))
+        array<int> ia = aboveD.sort_indices(order.ascending)
+        int k = 0
+        while k < math.min(2, ia.size())
+            chosen.push(above.get(ia.get(k)))
+            k += 1
+        array<int> ib = belowD.sort_indices(order.ascending)
+        k := 0
+        while k < math.min(2, ib.size())
+            chosen.push(below.get(ib.get(k)))
+            k += 1
+    else
+        chosen := live
+    // A third touch confirms the line (touchCount), and the anchors need at least 8 bars between them.
+    for ln in chosen
+        float slope = (ln.y2 - ln.y1) / (ln.x2 - ln.x1)
+        int end = math.min(n - 1, math.floor(ln.endX))
+        int count = 0
+        bool armed = false
+        int lastTouch = ln.x1
+        int x = ln.x1 + 1
+        while x <= end
+            if x == ln.x2
+                armed := false
+                lastTouch := x
+            else if not (x < ln.x1 + 3 or (x < ln.x2 and ln.x2 - x <= 2))
+                float v = ln.y1 + slope * (x - ln.x1)
+                float tol = 0.2 * rng.get(x)
+                bool touched = ln.kind == 1 ? b.h.get(x) >= v - tol : ln.kind == 0 ? b.l.get(x) <= v + tol : b.h.get(x) >= v - tol and b.l.get(x) <= v + tol
+                if armed and touched
+                    if x - lastTouch >= 5
+                        count += 1
+                        lastTouch := x
+                    armed := false
+                else
+                    float away = ln.kind == 1 ? v - b.h.get(x) : ln.kind == 0 ? b.l.get(x) - v : math.min(math.abs(b.h.get(x) - v), math.abs(b.l.get(x) - v))
+                    if away >= 0.5 * rng.get(x)
+                        armed := true
+            x += 1
+        ln.confirmed := ln.x2 - ln.x1 >= 8 and count > 0
+    array<TLine> res = array.new<TLine>()
+    if near
+        res := chosen
+    else
+        array<TLine> conf = array.new<TLine>()
+        array<float> confKey = array.new<float>()
+        array<TLine> pend = array.new<TLine>()
+        array<float> pendKey = array.new<float>()
+        for ln in chosen
+            if ln.confirmed
+                conf.push(ln)
+                confKey.push(-(ln.touches * 1e7 + ln.x2))
+            else
+                pend.push(ln)
+                pendKey.push(-ln.x2)
+        array<int> ic = confKey.sort_indices(order.ascending)
+        int k = 0
+        while k < math.min(8, ic.size())
+            res.push(conf.get(ic.get(k)))
+            k += 1
+        array<int> ip = pendKey.sort_indices(order.ascending)
+        k := 0
+        while k < math.min(2, ip.size())
+            res.push(pend.get(ip.get(k)))
+            k += 1
+    res
+
+// ───────────────────────────── 绘制 ─────────────────────────────
+type Ctx
+    Chart ch
+    int lastIdx
+    int winFrom
+
+tX(Ctx c, float idx) => timeAt(c.ch, idx)
+
+hLine(Ctx c, float x0, float x1, float price, color col, string style, int width, bool extRight) =>
+    line.new(tX(c, x0), price, tX(c, x1), price, xloc.bar_time, extRight ? extend.right : extend.none, col, style, width)
+
+seg(Ctx c, float x0, float y0, float x1, float y1, color col, string style, int width) =>
+    line.new(tX(c, x0), y0, tX(c, x1), y1, xloc.bar_time, extend.none, col, style, width)
+
+txt(Ctx c, float x, float y, string s, color col, string sz, bool above) =>
+    label.new(tX(c, x), y, s, xloc.bar_time, yloc.price, color(na), above ? label.style_label_down : label.style_label_up, col, sz)
+
+tag(Ctx c, float x, float y, string s, color col, bool above) =>
+    label.new(tX(c, x), y, s, xloc.bar_time, yloc.price, color.new(color.white, 10), above ? label.style_label_down : label.style_label_up, col, size.small)
+
+// ── SMC ──
+previousDayLevels(Bars b, bool futures) =>
+    int n = b.t.size()
+    float ph = na
+    float pl = na
+    int phi = -1
+    int pli = -1
+    if n >= 2
+        int cur = dayKey(b.t.get(n - 1), futures)
+        int prevKey = na
+        int i = n - 1
+        while i >= 0
+            int key = dayKey(b.t.get(i), futures)
+            if key != cur
+                if na(prevKey)
+                    prevKey := key
+                if key != prevKey
+                    break
+                if na(ph)
+                    ph := b.h.get(i)
+                    phi := i
+                    pl := b.l.get(i)
+                    pli := i
+                else
+                    if b.h.get(i) > ph
+                        ph := b.h.get(i)
+                        phi := i
+                    if b.l.get(i) < pl
+                        pl := b.l.get(i)
+                        pli := i
+            i -= 1
+    [ph, phi, pl, pli]
+
+drawSmc(Ctx c, Bars b) =>
+    int n = b.t.size()
+    int lastIdx = c.lastIdx
+    bool futures = syminfo.type == "futures"
+    // Trading day starts (grey) and the 09:30 New York open (red).
+    Smc s = newSmc(b)
+    smcSteps(s, 0, math.min(n, 4000))
+    smcSteps(s, math.min(n, 4000), math.min(n, 8000))
+    smcSteps(s, math.min(n, 8000), math.min(n, 12000))
+    smcSteps(s, math.min(n, 12000), n)
+    int secs = c.ch.secs
+    array<SmcGap> tfGaps = array.new<SmcGap>()
+    tfGaps.concat(smcTimeframeGaps(b, 900, secs))
+    tfGaps.concat(smcTimeframeGaps(b, 1800, secs))
+    tfGaps.concat(smcTimeframeGaps(b, 3600, secs))
+    // Refilled layers of gaps (history), faint.
+    if iSmcFilled
+        for g in s.gaps
+            int fromI = g.startIndex + 1
+            int k = 0
+            while k < g.rIdx.size()
+                if g.rIdx.get(k) >= c.winFrom
+                    color col = color.new(g.bullish ? FVG_BULL : FVG_BEAR, 92)
+                    box.new(tX(c, fromI), g.rTop.get(k), tX(c, g.rIdx.get(k)), g.rBot.get(k), col, 1, line.style_solid, extend.none, xloc.bar_time, col)
+                k += 1
+        for g in tfGaps
+            int k = 0
+            while k < g.rIdx.size()
+                if g.rIdx.get(k) >= c.winFrom
+                    color col = color.new(g.bullish ? FVG_BULL : FVG_BEAR, 92)
+                    box.new(tX(c, g.anchorIndex), g.rTop.get(k), tX(c, g.rIdx.get(k)), g.rBot.get(k), col, 1, line.style_solid, extend.none, xloc.bar_time, col)
+                k += 1
+    // Unfilled gaps: one small marker right of the candle where the zone began; overlapping gaps of all timeframes merge.
+    array<SmcGap> zoneIn = s.openGaps.copy()
+    for g in tfGaps
+        zoneIn.push(g)
+    for z in mergeGapZones(zoneIn, secs > 0 ? int(math.ceil(10800.0 / secs)) : 36)
+        if z.anchorIndex >= c.winFrom - 2
+            color base = z.bullish ? FVG_BULL : FVG_BEAR
+            int k = 0
+            while k < z.lTop.size()
+                box.new(tX(c, z.anchorIndex), z.lTop.get(k), tX(c, z.anchorIndex + 1), z.lBot.get(k), color(na), 1, line.style_solid, extend.none, xloc.bar_time, color.new(base, 20))
+                if z.lCount.get(k) > 1
+                    box.new(tX(c, z.anchorIndex), z.lTop.get(k), tX(c, z.anchorIndex + 1), z.lBot.get(k), color(na), 1, line.style_solid, extend.none, xloc.bar_time, color.new(color.black, 100 - math.min(20 * (z.lCount.get(k) - 1), 50)))
+                k += 1
+            box.new(tX(c, z.anchorIndex), z.top, tX(c, z.anchorIndex + 1), z.bottom, color.new(base, 10), 1, line.style_solid, extend.none, xloc.bar_time, color(na))
+    // Trapped-trader zones run to the right edge.
+    int nb = 0
+    for bl in s.blocks
+        if nb < 10
+            color col = bl.bullish ? color.rgb(49, 121, 245, 80) : color.rgb(255, 0, 0, 60)
+            box.new(tX(c, bl.startIndex), bl.top, tX(c, bl.startIndex + 1), bl.bottom, color(na), 1, line.style_solid, extend.right, xloc.bar_time, col)
+        nb += 1
+    // Equal highs / lows.
+    for e in s.equals
+        if e.toIndex >= c.winFrom
+            color col = e.isHigh ? SMC_RED : SMC_GREEN
+            seg(c, e.fromIndex, e.fromPrice, e.toIndex, e.toPrice, col, line.style_dotted, 1)
+            txt(c, (e.fromIndex + e.toIndex) / 2.0, e.toPrice, e.isHigh ? "EQH" : "EQL", col, size.tiny, e.isHigh)
+    // Internal (dashed) and swing (solid) structure breaks.
+    for st in s.structures
+        if st.toIndex >= c.winFrom
+            color col = st.bullish ? SMC_GREEN : SMC_RED
+            hLine(c, st.fromIndex, st.toIndex, st.price, col, st.internal ? line.style_dashed : line.style_solid, 1, false)
+            txt(c, math.round(0.5 * (st.fromIndex + st.toIndex)), st.price, st.choch ? "CHoCH" : "BOS", col, st.internal ? size.tiny : size.small, st.bullish)
+    // Strong / weak high and low, extended 20 bars past the last candle.
+    if iSmcDays and n > 1
+        int step = math.round((b.t.get(n - 1) - b.t.get(n - 2)) / 1000.0)
+        if step > 0 and step < 86400
+            float bottom = INF
+            int i = math.max(1, c.winFrom)
+            while i < n
+                bottom := math.min(bottom, b.l.get(i))
+                i += 1
+            i := math.max(1, c.winFrom)
+            int prevKey = dayKey(b.t.get(i - 1), futures)
+            int pm = nyMinute(b.t.get(i - 1))
+            bool prevReached = pm + step / 60.0 > 570 and pm < 960
+            while i < n
+                int tt = b.t.get(i)
+                int key = dayKey(tt, futures)
+                int mn = nyMinute(tt)
+                bool reached = mn + step / 60.0 > 570 and mn < 960
+                bool dayStart = key != prevKey
+                bool openBar = reached and not prevReached
+                prevKey := key
+                prevReached := reached
+                if dayStart
+                    line.new(tt, b.l.get(i), tt, b.h.get(i), xloc.bar_time, extend.both, color.rgb(134, 139, 148, 15), line.style_dashed, 1)
+                    label.new(tt, bottom, str.format_time(tt, "HH:mm", "Asia/Shanghai"), xloc.bar_time, yloc.price, color(na), label.style_label_left, color.rgb(134, 139, 148, 15), size.small)
+                if openBar
+                    line.new(tt, b.l.get(i), tt, b.h.get(i), xloc.bar_time, extend.both, color.rgb(242, 54, 69, 10), line.style_dashed, 1)
+                    label.new(tt, bottom, str.format_time(tt, "HH:mm", "Asia/Shanghai") + " 美股开盘", xloc.bar_time, yloc.price, color(na), label.style_label_left, color.rgb(242, 54, 69, 10), size.small)
+                i += 1
+    if not na(s.tTop) and not na(s.tBottom)
+        hLine(c, s.tTopIndex, lastIdx + 20, s.tTop, SMC_BLUE, line.style_solid, 1, false)
+        txt(c, lastIdx + 16, s.tTop, s.swingBias == -1 ? "Strong High" : "Weak High", SMC_RED, size.tiny, true)
+        hLine(c, s.tBottomIndex, lastIdx + 20, s.tBottom, SMC_BLUE, line.style_solid, 1, false)
+        txt(c, lastIdx + 16, s.tBottom, s.swingBias == 1 ? "Strong Low" : "Weak Low", SMC_GREEN, size.tiny, false)
+    // Previous day high / low.
+    [ph, phi, pl, pli] = previousDayLevels(b, futures)
+    if phi >= 0
+        hLine(c, phi, lastIdx + 20, ph, SMC_BLUE, line.style_solid, 1, false)
+        label.new(tX(c, lastIdx + 20), ph, "PDH", xloc.bar_time, yloc.price, color(na), label.style_label_left, SMC_BLUE, size.small)
+        hLine(c, pli, lastIdx + 20, pl, SMC_BLUE, line.style_solid, 1, false)
+        label.new(tX(c, lastIdx + 20), pl, "PDL", xloc.bar_time, yloc.price, color(na), label.style_label_left, SMC_BLUE, size.small)
+
+// ── MM ──
+mmTfOn(int tf) => tf == 60 ? iMm1 : tf == 300 ? iMm5 : tf == 900 ? iMm15 : tf == 1800 ? iMm30 : iMm60
+abTfOn(int tf) => tf == 60 ? iAb1 : tf == 300 ? iAb5 : tf == 900 ? iAb15 : tf == 1800 ? iAb30 : iAb60
+tfLabel(int tf) => tf == 60 ? "1m" : tf == 300 ? "5m" : tf == 900 ? "15m" : tf == 1800 ? "30m" : "1h"
+
+drawMm(Ctx c, Bars bk, MmPat p, string tf, bool major) =>
+    bool up = p.sign > 0
+    bool live = p.status <= 1
+    float bo = indexAt(c.ch, bk.t.get(p.breakoutIndex))
+    float endI = p.endIndex < 0 ? -1.0 : indexAt(c.ch, bk.t.get(p.endIndex))
+    if live or endI >= c.winFrom
+        color col = color.new(MM_COLOR, major ? 65 : 85)
+        if live
+            hLine(c, bo, bo + 1, p.target, col, line.style_solid, 1, true)
+        else
+            hLine(c, math.max(bo, endI - 4), endI + 1, p.target, col, line.style_solid, 1, false)
+        if iFull
+            float lI = indexAt(c.ch, up ? bk.lt.get(p.lIndex) : bk.ht.get(p.lIndex))
+            float hI = indexAt(c.ch, up ? bk.ht.get(p.hIndex) : bk.lt.get(p.hIndex))
+            seg(c, lI, p.lPrice, hI, p.hPrice, MM_COLOR, line.style_solid, 1)
+            seg(c, hI, p.hPrice, bo, p.hPrice, MM_COLOR, line.style_dotted, 1)
+            seg(c, bo, p.lPrice, bo, p.hPrice, MM_COLOR, line.style_solid, 1)
+            seg(c, bo, p.hPrice, bo, p.target, MM_COLOR, line.style_dashed, 1)
+            tag(c, lI, p.lPrice, "L " + fmtP(p.lPrice), MM_COLOR, not up)
+            tag(c, hI, p.hPrice, "H " + fmtP(p.hPrice), MM_COLOR, up)
+            string pend = p.status != 0 ? "" : p.kind == 1 ? "（大K还在连续）" : "（待跟随K）"
+            string reached = p.status == 2 ? " · 已到" : ""
+            string sizeTxt = (p.kind == 1 ? "长 " : "波段 ") + str.tostring(p.prominence, "#.0") + " ATR"
+            string name = p.kind == 1 ? "连续大K MM" : "突破点 MM"
+            string s = name + " " + tf + " · 影线 " + fmtP(p.target) + " · 实体 " + fmtP(p.bodyTarget) + " · " + sizeTxt + reached + pend
+            tag(c, live ? c.lastIdx + 8 : endI, p.target, s, MM_COLOR, up)
+
+runMm(Ctx c, Bars chartB, Bars minutes, int tf, array<MmPat> outP, array<Bars> outB, array<string> outTf) =>
+    int secs = c.ch.secs
+    Bars src = na
+    if tf >= secs and tf % secs == 0
+        src := chartB
+    else if not na(minutes) and minutes.t.size() > 0 and tf % 60 == 0
+        src := minutes
+    if not na(src)
+        Bars bk = aggregate(src, tf)
+        if bk.t.size() >= 3
+            array<MmPat> found = array.new<MmPat>()
+            if iMmSwing
+                MmState st = newMm(bk)
+                int n = bk.t.size()
+                mmSteps(st, 0, math.min(n, 5000))
+                mmSteps(st, math.min(n, 5000), math.min(n, 10000))
+                mmSteps(st, math.min(n, 10000), math.min(n, 15000))
+                mmSteps(st, math.min(n, 15000), n)
+                for p in st.patterns
+                    if not p.dropped
+                        found.push(p)
+            if iMmSpike
+                detectSpikeMm(bk, atrValues(bk, MM_ATR_PERIOD), found)
+            for p in found
+                if p.status <= 2
+                    outP.push(p)
+                    outB.push(bk)
+                    outTf.push(tfLabel(tf))
+
+// ── AB=CD ──
+drawAb(Ctx c, Bars bk, AbPat p, string tf, int tfSecs, bool live) =>
+    bool up = p.sign > 0
+    float cI = indexAt(c.ch, up ? bk.lt.get(p.cIndex) : bk.ht.get(p.cIndex))
+    float eI = p.eIndex < 0 ? na : indexAt(c.ch, up ? bk.ht.get(p.eIndex) : bk.lt.get(p.eIndex))
+    float right = live ? INF : na(eI) ? cI : eI
+    if right >= c.winFrom - 3
+        color col = color.new(ABCD_COLOR, 70)
+        float centre = na(eI) ? cI : eI
+        float half = math.min(6.0, math.max(3.0, (centre - cI) / 2))
+        bool recent = c.lastIdx - centre < 5
+        if live
+            hLine(c, cI, cI + 1, p.d, col, line.style_solid, 2, true)
+        else
+            hLine(c, centre - half, recent ? centre - half + 1 : centre + 1, p.d, col, line.style_solid, 1, recent)
+        if iFull
+            float aI = indexAt(c.ch, up ? bk.lt.get(p.aIndex) : bk.ht.get(p.aIndex))
+            float bI = indexAt(c.ch, up ? bk.ht.get(p.bIndex) : bk.lt.get(p.bIndex))
+            seg(c, aI, p.aPrice, bI, p.bPrice, ABCD_COLOR, line.style_solid, 2)
+            seg(c, bI, p.bPrice, cI, p.cPrice, ABCD_COLOR, line.style_solid, 2)
+            if not na(eI)
+                seg(c, cI, p.cPrice, eI, live ? p.ePrice : p.d, ABCD_COLOR, line.style_solid, 2)
+            txt(c, aI, p.aPrice, "A", ABCD_COLOR, size.small, not up)
+            txt(c, bI, p.bPrice, "B", ABCD_COLOR, size.small, up)
+            txt(c, cI, p.cPrice, "C", ABCD_COLOR, size.small, not up)
+            string name = p.kind == 1 ? "急速转通道 AB=CD" : "AB=CD"
+            if live
+                float dI = indexAt(c.ch, bk.t.get(p.cIndex) + (p.bIndex - p.aIndex) * tfSecs * 1000)
+                seg(c, cI, p.cPrice, dI, p.d, ABCD_COLOR, line.style_dashed, 2)
+                txt(c, dI, p.d, "D", ABCD_COLOR, size.small, up)
+                tag(c, c.lastIdx + 8, p.d, name + " " + tf + " · D " + fmtP(p.d) + (p.confirmedIndex < 0 ? "（C 未定）" : ""), ABCD_COLOR, up)
+            else if not na(eI)
+                txt(c, eI, p.d, "D", ABCD_COLOR, size.small, up)
+                tag(c, eI, p.d, name + " " + tf + " · D " + fmtP(p.d) + " · 实体 " + fmtP(p.bodyD), ABCD_COLOR, up)
+
+runAb(Ctx c, Bars chartB, Bars minutes, int tf, array<AbPat> outP, array<Bars> outB, array<int> outTf) =>
+    int secs = c.ch.secs
+    Bars src = na
+    if tf >= secs and tf % secs == 0
+        src := chartB
+    else if not na(minutes) and minutes.t.size() > 0 and tf % 60 == 0
+        src := minutes
+    if not na(src)
+        Bars bk = aggregate(src, tf)
+        int n = bk.t.size()
+        if n >= 3
+            array<AbPat> legs = array.new<AbPat>()
+            if iAbLeg
+                AbState st = newAb(bk)
+                abSteps(st, 0, math.min(n, 5000))
+                abSteps(st, math.min(n, 5000), math.min(n, 10000))
+                abSteps(st, math.min(n, 10000), math.min(n, 15000))
+                abSteps(st, math.min(n, 15000), n)
+                legs := abFinish(st)
+            array<AbPat> found = legs.copy()
+            if iAbSpike
+                for s in detectSpikeChannel(bk, atrValues(bk, AB_ATR_PERIOD))
+                    bool dup = false
+                    for l in legs
+                        if l.sign == s.sign and l.cIndex == s.cIndex and math.abs(l.d - s.d) <= 0.25 * s.atr
+                            dup := true
+                    if not dup
+                        found.push(s)
+            for p in found
+                bool live = not p.abandoned and p.endIndex < 0 and p.outcome != 3
+                if live or (p.outcome == 1 and p.endIndex >= 0)
+                    outP.push(p)
+                    outB.push(bk)
+                    outTf.push(tf)
+
+abLive(AbPat p) => not p.abandoned and p.endIndex < 0 and p.outcome != 3
+
+// ── 趋势线 ──
+drawTrend(Ctx c, Bars b) =>
+    for ln in selectTrendlines(b, iTlMode == "默认")
+        line.new(tX(c, ln.x1), ln.y1, tX(c, ln.x2), ln.y2, xloc.bar_time, ln.extendRight ? extend.right : extend.none, TL_COLOR, ln.confirmed ? line.style_solid : line.style_dashed, 1)
+
+// ───────────────────────────── 数据与主流程 ─────────────────────────────
+var Bars allBars = newBars()
+var Bars minBars = newBars()
+barsPush(allBars, time, open, high, low, close)
+[mT, mO, mH, mL, mC] = request.security_lower_tf(syminfo.tickerid, "1", [time, open, high, low, close], ignore_invalid_timeframe = true)
+if timeframe.in_seconds() > 60 and not na(mT)
+    int k = 0
+    while k < mT.size()
+        barsPush(minBars, mT.get(k), mO.get(k), mH.get(k), mL.get(k), mC.get(k))
+        k += 1
+    if minBars.t.size() > 60000
+        minBars := barsSlice(minBars, minBars.t.size() - 25000, minBars.t.size())
+
+if barstate.islast
+    for x in line.all
+        x.delete()
+    for x in label.all
+        x.delete()
+    for x in box.all
+        x.delete()
+    int total = allBars.t.size()
+    Bars cb = barsSlice(allBars, math.max(0, total - MAX_CHART_BARS), total)
+    int secs = chartBarSeconds(cb)
+    int n = cb.t.size()
+    if secs > 0 and n >= 3
+        Chart ch = Chart.new(cb, secs, secs * 1000, n - 1)
+        Ctx c = Ctx.new(ch, n - 1, math.max(0, n - 1 - iWindow))
+        Bars minutes = na
+        if secs > 60 and minBars.t.size() > 0
+            int endT = cb.t.get(n - 1) + secs * 1000
+            int upto = lowerBound(minBars.t, endT)
+            int fromI = math.max(lowerBound(minBars.t, cb.t.get(0)), upto - 20000)
+            if upto > fromI
+                minutes := barsSlice(minBars, fromI, upto)
+        // TradingView keeps at most 500 lines / labels / boxes and drops the oldest first: history first, what is in play last.
+        array<MmPat> ps = array.new<MmPat>()
+        array<Bars> bs = array.new<Bars>()
+        array<string> tfs = array.new<string>()
+        array<bool> majors = array.new<bool>()
+        if iMm and (iMmSwing or iMmSpike)
+            if iMm1
+                runMm(c, cb, minutes, 60, ps, bs, tfs)
+            if iMm5
+                runMm(c, cb, minutes, 300, ps, bs, tfs)
+            if iMm15
+                runMm(c, cb, minutes, 900, ps, bs, tfs)
+            if iMm30
+                runMm(c, cb, minutes, 1800, ps, bs, tfs)
+            if iMm60
+                runMm(c, cb, minutes, 3600, ps, bs, tfs)
+            int m = ps.size()
+            int i = 0
+            while i < m
+                MmPat p = ps.get(i)
+                bool major = true
+                int j = 0
+                while j < m and major
+                    MmPat q = ps.get(j)
+                    if j != i and q.kind == p.kind and tfs.get(j) == tfs.get(i) and q.sign == p.sign and q.breakoutIndex == p.breakoutIndex and (q.prominence > p.prominence or (q.prominence == p.prominence and j < i))
+                        major := false
+                    j += 1
+                majors.push(major)
+                i += 1
+        array<AbPat> aps = array.new<AbPat>()
+        array<Bars> abBars = array.new<Bars>()
+        array<int> atfs = array.new<int>()
+        if iAb and (iAbLeg or iAbSpike)
+            if iAb1
+                runAb(c, cb, minutes, 60, aps, abBars, atfs)
+            if iAb5
+                runAb(c, cb, minutes, 300, aps, abBars, atfs)
+            if iAb15
+                runAb(c, cb, minutes, 900, aps, abBars, atfs)
+            if iAb30
+                runAb(c, cb, minutes, 1800, aps, abBars, atfs)
+            if iAb60
+                runAb(c, cb, minutes, 3600, aps, abBars, atfs)
+        int k = 0
+        while k < aps.size()
+            if not abLive(aps.get(k))
+                drawAb(c, abBars.get(k), aps.get(k), tfLabel(atfs.get(k)), atfs.get(k), false)
+            k += 1
+        k := 0
+        while k < ps.size()
+            if ps.get(k).status > 1
+                drawMm(c, bs.get(k), ps.get(k), tfs.get(k), majors.get(k))
+            k += 1
+        if iSmc
+            drawSmc(c, cb)
+        k := 0
+        while k < ps.size()
+            if ps.get(k).status <= 1
+                drawMm(c, bs.get(k), ps.get(k), tfs.get(k), majors.get(k))
+            k += 1
+        k := 0
+        while k < aps.size()
+            if abLive(aps.get(k))
+                drawAb(c, abBars.get(k), aps.get(k), tfLabel(atfs.get(k)), atfs.get(k), true)
+            k += 1
+        if iTl
+            drawTrend(c, cb)
