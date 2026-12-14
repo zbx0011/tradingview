@@ -1,6 +1,7 @@
 """Windows quote window for the existing Kline Studio loopback feeds."""
 
 import ctypes
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
@@ -9,10 +10,14 @@ import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Event, Thread
+import re
+from threading import BoundedSemaphore, Event, Thread
 from typing import NamedTuple
 import time
 import tkinter as tk
+from tkinter import messagebox, simpledialog
+from tkinter.font import Font
+from urllib.parse import urlsplit
 import urllib.error
 import urllib.request
 
@@ -43,7 +48,16 @@ RED = "#f05b69"
 KLINE_BARS = 30
 KLINE_INTERVALS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600}
 KLINE_BAR_PX = 5
+BYBIT_SNAPSHOT_SLOT = BoundedSemaphore(1)
+POLL_PERIOD = 1.5
+BACKUP_AFTER = 1.2
+# A failed polling round does not immediately invalidate a recent source tick.
+QUOTE_FAILURE_GRACE_MS = 8_000
 PATH = Path(__file__).with_name("settings.json")
+ALERT_PATH = Path(__file__).with_name("alert-state.json")
+
+ALERT_BACKGROUNDS = {"up": "#176046", "down": "#8b2e3e"}
+EDGE_CHART_TITLE = re.compile(r"^K线工坊 · ([A-Z]+) · 实时行情(?: 和另外 [0-9]+ 个页面| and [0-9]+ more pages)?(?: - .+)? - Microsoft Edge$")
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -93,6 +107,12 @@ def is_live(quote, now_ms):
     return quote is not None and quote.connected and -5000 <= now_ms - quote.time_ms <= 20000
 
 
+def display_quote_is_live(quote, available, now_ms):
+    if not is_live(quote, now_ms):
+        return False
+    return bool(available or now_ms - quote.time_ms <= QUOTE_FAILURE_GRACE_MS)
+
+
 def fetch_quote(url, feed):
     try:
         with OPENER.open(url, timeout=4) as response:
@@ -101,25 +121,55 @@ def fetch_quote(url, feed):
         return None
 
 
+def route_results(pool, in_flight, routes, read):
+    """Give the preferred route a head start and try a backup if it stalls."""
+    candidates = [route for route in routes if route not in in_flight or in_flight[route].done()]
+    if not candidates:
+        return
+
+    def submit(route):
+        future = pool.submit(read, route)
+        in_flight[route] = future
+        return future
+
+    primary, *backups = candidates
+    first = submit(primary)
+    done, _ = wait((first,), timeout=BACKUP_AFTER)
+    if done:
+        yield primary, first.result()
+        pending = {}
+    else:
+        pending = {first: primary}
+    pending.update((submit(route), route) for route in backups)
+    while pending:
+        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            yield pending.pop(future), future.result()
+
+
 def poll_quotes(name, feed, symbol, events, stop):
     urls = quote_urls(feed, symbol)
     preferred = urls[0]
-    while not stop.is_set():
-        newest = None
-        for url in (preferred, *(route for route in urls if route != preferred)):
-            if stop.is_set():
-                return
-            quote = fetch_quote(url, feed)
-            if quote is None:
-                continue
-            if is_live(quote, time.time() * 1000):
-                preferred = url
-                newest = quote
-                break
-            if newest is None or quote.time_ms > newest.time_ms:
-                newest = quote
-        events.put((name, stop, newest))
-        stop.wait(1.25 if is_live(newest, time.time() * 1000) else 2)
+    in_flight = {}
+    with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+        while not stop.is_set():
+            started = time.monotonic()
+            newest = None
+            live = False
+            routes = [preferred, *(url for url in urls if url != preferred)]
+            for url, quote in route_results(pool, in_flight, routes, lambda url: fetch_quote(url, feed)):
+                if stop.is_set():
+                    return
+                if quote is None:
+                    continue
+                if is_live(quote, time.time() * 1000):
+                    preferred, newest, live = url, quote, True
+                    break
+                if newest is None or quote.time_ms > newest.time_ms:
+                    newest = quote
+            events.put((name, stop, newest))
+            period = POLL_PERIOD if live else 2
+            stop.wait(max(.25, period - (time.monotonic() - started)))
 
 
 def candles_from(payload):
@@ -142,8 +192,9 @@ def fetch_candles(port, feed, symbol, interval):
     # The tunnel is slow (~50 KB/s): only ask for the few bars shown, never the full history.
     if feed == "mt5":
         extra = "" if symbol == "USTEC" else f"&symbol={symbol}"
-        url = f"http://127.0.0.1:{port}/api/mt5-ustec/candles?interval={interval}&count={KLINE_BARS + 2}{extra}"
-        with OPENER.open(url, timeout=10) as response:
+        prefix = "" if port == 8768 else "/api/mt5-ustec"
+        url = f"http://127.0.0.1:{port}{prefix}/candles?interval={interval}&count={KLINE_BARS + 2}{extra}"
+        with OPENER.open(url, timeout=2 if port == 8768 else 10) as response:
             return candles_from(json.load(response))
     # Bybit bars only come from the event stream (no count option): read its snapshot once, then hang up.
     url = f"http://127.0.0.1:{port}/api/bybit/stream?symbol={symbol}&interval={interval}"
@@ -161,23 +212,55 @@ def fetch_candles(port, feed, symbol, interval):
     return None
 
 
+def merge_candle_tail(previous, incoming):
+    if not previous:
+        return incoming
+    if incoming[-1][0] >= previous[-1][0]:
+        if len(incoming) >= KLINE_BARS:
+            return incoming
+        older, newer = previous, incoming
+    else:
+        older, newer = incoming, previous
+    by_time = {bar[0]: bar for bar in (*older, *newer)}
+    return [by_time[stamp] for stamp in sorted(by_time)[-KLINE_BARS - 5:]]
+
+
 def poll_candles(name, feed, symbol, interval, events, stop):
     # Between refreshes the window keeps the newest bar moving from its own quote polls.
-    refresh = 30 if feed == "mt5" else 900
+    mt5 = feed == "mt5"
+    ports = (8768, 8770, 8769) if mt5 else (8770, 8769)
+    cached = None
     while not stop.is_set():
         bars = None
-        for port in (8770, 8769):
+        for port in ports:
             try:
-                bars = fetch_candles(port, feed, symbol, interval)
+                if mt5:
+                    latest = fetch_candles(port, feed, symbol, interval)
+                else:
+                    # Keep two large snapshots from competing with each other on the tunnel.
+                    with BYBIT_SNAPSHOT_SLOT:
+                        if stop.is_set():
+                            return
+                        latest = fetch_candles(port, feed, symbol, interval)
             except (OSError, ValueError, HTTPException):
-                bars = None
-            if bars or stop.is_set():
-                break
-        if stop.is_set():
-            return
+                latest = None
+            if stop.is_set():
+                return
+            if latest:
+                bars = merge_candle_tail(bars, latest) if mt5 else latest
+                if not mt5 or len(bars) >= KLINE_BARS:
+                    break
         if bars:
-            events.put((name, stop, bars))
-        stop.wait(refresh if bars else 30)
+            if mt5:
+                # A restarted VPS may initially return only its newest few bars.
+                cached = merge_candle_tail(cached, bars)
+                events.put((name, stop, cached))
+            else:
+                events.put((name, stop, bars))
+        if mt5 and bars and len(bars) < KLINE_BARS:
+            stop.wait(10)
+        else:
+            stop.wait(900 if bars and not mt5 else 30)
 
 
 def apply_tick(bars, price, now, step):
@@ -206,6 +289,137 @@ def open_positions(payload):
 
 BEIJING = timezone(timedelta(hours=8))
 DISPLAY = {symbol: name for name, (_, symbol, _) in SYMBOLS.items()}
+ALERT_SYMBOLS = {**DISPLAY, "XAUUSD.MT5": "XAUUSD", "XAGUSD.MT5": "XAGUSD"}
+
+
+def alert_direction(row):
+    direction = row.get("triggeredDirection")
+    if direction in ("up", "down"):
+        return direction
+    # During a mixed rollout the older VPS includes only the condition and prices.
+    condition = row.get("condition")
+    if condition in ("greater", "less"):
+        return "up" if condition == "greater" else "down"
+    bid, threshold = row.get("triggeredPrice"), row.get("price")
+    if type(bid) in (int, float) and type(threshold) in (int, float) and bid != threshold:
+        return "up" if bid > threshold else "down"
+    return None
+
+
+class FlashAlerts:
+    def __init__(self, path):
+        self.path = path
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        seen, pending = saved.get("seen"), saved.get("pending")
+        self.seen = ({key: ts for key, ts in seen.items() if type(ts) is int}
+                     if isinstance(seen, dict) else None)
+        self.pending = {}
+        if isinstance(pending, dict):
+            for name, entry in pending.items():
+                if name in SYMBOLS and isinstance(entry, list) and len(entry) == 2:
+                    direction, timestamp = entry
+                    if direction in ("up", "down") and type(timestamp) is int:
+                        self.pending[name] = (direction, timestamp)
+
+    def ingest(self, rows):
+        initial = self.seen is None
+        if initial:
+            self.seen = {}
+        changed = initial
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            alert_id, timestamp, symbol = row.get("id"), row.get("triggeredAt"), row.get("symbol")
+            if not isinstance(alert_id, str) or type(timestamp) is not int or timestamp <= 0 or not isinstance(symbol, str):
+                continue
+            name = ALERT_SYMBOLS.get(symbol)
+            if name is None or timestamp <= self.seen.get(alert_id, 0):
+                continue
+            self.seen[alert_id] = timestamp
+            changed = True
+            direction = alert_direction(row)
+            if not initial and direction and timestamp >= self.pending.get(name, ("", 0))[1]:
+                self.pending[name] = (direction, timestamp)
+        if changed:
+            # Retain a bounded history of old IDs so a stale response cannot flash them again.
+            if len(self.seen) > 1000:
+                self.seen = dict(sorted(self.seen.items(), key=lambda pair: pair[1])[-1000:])
+            self.save()
+
+    def acknowledge(self, name):
+        if self.pending.pop(name, None) is not None:
+            self.save()
+
+    def save(self):
+        temp = self.path.with_suffix(".tmp")
+        try:
+            temp.write_text(json.dumps({"seen": self.seen, "pending": self.pending}), encoding="utf-8")
+            os.replace(temp, self.path)
+        except OSError:
+            pass
+
+
+def chart_origin(value):
+    """Keep the account's HTTPS origin in local settings, never in the public source."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or any(c.isspace() or c in '\\\\?#' for c in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme != "https" or not url.hostname or url.username is not None or url.path not in ("", "/"):
+            return None
+        if url.port == 0:
+            return None
+    except ValueError:
+        return None
+    return "https://" + url.netloc
+
+
+def chart_title_symbol(title):
+    match = EDGE_CHART_TITLE.fullmatch(title.replace("\u200b", ""))
+    return DISPLAY.get(match[1]) if match else None
+
+
+def foreground_chart_symbol(user32):
+    hwnd = user32.GetForegroundWindow()
+    title = ctypes.create_unicode_buffer(512)
+    if hwnd and user32.GetWindowTextW(hwnd, title, len(title)):
+        return chart_title_symbol(title.value)
+    return None
+
+
+def fetch_price_alerts(port):
+    try:
+        url = f"http://127.0.0.1:{port}/api/price-alerts"
+        with OPENER.open(url, timeout=3) as response:
+            payload = json.load(response)
+        alerts = payload.get("alerts") if isinstance(payload, dict) else None
+        return alerts if isinstance(alerts, list) else None
+    except (OSError, ValueError, HTTPException):
+        return None
+
+
+def poll_price_alerts(events, stop):
+    routes = [8770, 8769]
+    in_flight = {}
+    with ThreadPoolExecutor(max_workers=len(routes)) as pool:
+        while not stop.is_set():
+            started = time.monotonic()
+            for port, alerts in route_results(pool, in_flight, routes, fetch_price_alerts):
+                if stop.is_set():
+                    return
+                if alerts is not None:
+                    events.put(alerts)
+                    routes = [port, *[other for other in routes if other != port]]
+                    break
+            stop.wait(max(.25, 2.5 - (time.monotonic() - started)))
 
 
 def midnight_ms():
@@ -243,28 +457,42 @@ def closed_today(port, payload, start):
     return [t for t in history if t.get("fill") and t.get("exit") and exit_time(t) >= start], capped
 
 
+def fetch_positions(port, history_key, history):
+    try:
+        data = read_book(port, "/open")
+        positions = open_positions(data)
+        start = midnight_ms()
+        key = (start, data["revision"])
+        if key != history_key:
+            history = closed_today(port, data, start)
+        return key, positions, history
+    except (OSError, ValueError, HTTPException, KeyError, TypeError):
+        return None
+
+
 def poll_positions(events, stop):
     routes = [8770, 8769]
     history_key = None
     history = ([], False)
-    while not stop.is_set():
-        result = None
-        for port in tuple(routes):
-            try:
-                data = read_book(port, "/open")
-                positions = open_positions(data)
-                start = midnight_ms()
-                key = (start, data["revision"])
-                if key != history_key:
-                    history = closed_today(port, data, start)
-                    history_key = key
-                result = (positions, *history)
-                routes = [port, *[other for other in routes if other != port]]
-                break
-            except (OSError, ValueError, HTTPException, KeyError, TypeError):
-                continue
-        events.put((time.monotonic(), result))
-        stop.wait(1.5)
+    in_flight = {}
+    with ThreadPoolExecutor(max_workers=len(routes)) as pool:
+        while not stop.is_set():
+            started = time.monotonic()
+            result = None
+            # Each request gets the history state at the beginning of its round.
+            def read(port, key=history_key, cached=history):
+                return fetch_positions(port, key, cached)
+
+            for port, payload in route_results(pool, in_flight, routes, read):
+                if stop.is_set():
+                    return
+                if payload is not None:
+                    history_key, positions, history = payload
+                    result = (positions, *history)
+                    routes = [port, *[other for other in routes if other != port]]
+                    break
+            events.put((time.monotonic(), result))
+            stop.wait(max(.25, POLL_PERIOD - (time.monotonic() - started)))
 
 
 def trade_value(trade, quote, live):
@@ -367,9 +595,17 @@ class QuoteWindow:
         self.events = Queue()
         self.book_events = Queue()
         self.book_stop = Event()
+        self.alert_stop = Event()
+        self.alert_events = Queue()
+        self.flash = FlashAlerts(ALERT_PATH)
+        self.alert_backgrounds = {}
+        self.edge_symbol = None
+        self.edge_entered_at = 0
         self.book = None
         self.expanded = False
         self.detail_content = None
+        self.record_render_key = None
+        self.row_rendered = {}
         self.restore_y = None
         self.book_time = 0.0
         self.workers = {}
@@ -382,12 +618,28 @@ class QuoteWindow:
         self.rows = {}
         self.drag = None
         self.resize_start = None
+        self.resize_job = None
+        self.resize_point = None
         original = read_original_layout()
         default_size = original.get("size", {})
-        self.width = max(340, int(self.settings.get("width", default_size.get("width", 390))))
-        self.height = max(120, int(self.settings.get("height", default_size.get("height", 160))))
+        self.width = int(self.settings.get("width", default_size.get("width", 390)))
+        self.height = int(self.settings.get("height", default_size.get("height", 160)))
         size = max(8, min(24, int(original.get("font_size", 11))))
+        self.ui_scale = 1.0
+        self.font_sizes = []
+        def scalable_font(family, points):
+            pixels = points * float(root.tk.call("tk", "scaling"))
+            font = Font(root=root, family=family, size=-round(pixels))
+            self.font_sizes.append((font, pixels))
+            return font
+
+        small = scalable_font("Segoe UI", max(8, size - 1))
+        record_heading = scalable_font("Segoe UI Semibold", max(8, size - 1))
+        grip_font = scalable_font("Segoe UI Symbol", 10)
+        self.menu_font = scalable_font("Microsoft YaHei UI", 10)
         self.user32 = ctypes.windll.user32
+        self.user32.GetForegroundWindow.restype = wintypes.HWND
+        self.user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
         self.user32.GetParent.argtypes = (ctypes.c_void_p,)
         self.user32.GetParent.restype = ctypes.c_void_p
         self.user32.SetWindowPos.argtypes = (
@@ -398,7 +650,7 @@ class QuoteWindow:
         root.withdraw()
         root.title(TITLE)
         root.overrideredirect(True)
-        root.attributes("-alpha", max(0.35, min(1, float(original.get("opacity", 1)))))
+        root.attributes("-alpha", 1.0)
         self.topmost = tk.BooleanVar(value=self.settings.get("topmost", True) is not False)
         root.attributes("-topmost", self.topmost.get())
         root.configure(bg=BASE)
@@ -416,34 +668,35 @@ class QuoteWindow:
             self.container, text="▸ 今日记录    待同步", command=self.toggle_history,
             anchor="w", bg=BASE, fg=TEXT, activebackground="#252c34", activeforeground=TEXT,
             relief="flat", bd=0, highlightthickness=0, padx=1, pady=2, cursor="hand2",
-            font=("Segoe UI", max(8, size - 1)),
+            font=small,
         )
         self.history_button.pack(fill="x", pady=(4, 0))
         self.history_button.bind("<Button-3>", lambda event: self.show_menu(event.x_root, event.y_root))
         self.details = tk.Frame(self.container, bg=BASE)
         self.detail_text = tk.Text(self.details, width=1, height=7, wrap="word", relief="flat",
                                    bg=BASE, fg=TEXT, highlightthickness=0, bd=0, cursor="arrow",
-                                   state="disabled", font=("Segoe UI", max(8, size - 1)))
+                                   state="disabled", font=small)
         for kind, (fg, bg) in {"win": (GREEN, WIN_BG), "loss": (RED, LOSS_BG),
                                "flat": (MUTED, BASE), "note": (MUTED, BASE)}.items():
             self.detail_text.tag_configure("bg_" + kind, background=bg, lmargin1=6, lmargin2=6,
                                            foreground=MUTED if kind == "note" else TEXT)
             self.detail_text.tag_configure("head_" + kind, foreground=fg,
-                                           font=("Segoe UI Semibold", max(8, size - 1)))
-        scrollbar = tk.Scrollbar(self.details, command=self.detail_text.yview)
+                                           font=record_heading)
+        self.record_kinds = ("win", "loss", "flat", "note")
+        scrollbar = self.scrollbar = tk.Scrollbar(self.details, command=self.detail_text.yview)
         self.detail_text.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         self.detail_text.pack(side="left", fill="both", expand=True)
         self.grip = tk.Label(root, text="◢", bg=BASE, fg="#596471", cursor="size_nw_se",
-                             font=("Segoe UI Symbol", 10), padx=1, pady=0)
+                             font=grip_font, padx=1, pady=0)
         self.grip.place(relx=1.0, rely=1.0, anchor="se")
         self.grip.bind("<ButtonPress-1>", self.begin_resize)
         self.grip.bind("<B1-Motion>", self.resize)
         self.grip.bind("<ButtonRelease-1>", self.end_resize)
         symbol_gap = max(0, min(120, int(original.get("symbol_price_gap", 20))))
         change_gap = max(0, min(80, int(original.get("price_change_gap", 12))))
-        mono = ("Cascadia Mono", max(8, size - 1))
-        fonts = (("Segoe UI Semibold", size), ("Cascadia Mono", size), mono, mono)
+        mono = scalable_font("Cascadia Mono", max(8, size - 1))
+        fonts = (scalable_font("Segoe UI Semibold", size), scalable_font("Cascadia Mono", size), mono, mono)
         # Measure representative values using Tk's current monitor scale.
         measure = lambda value: int(root.tk.call("font", "measure", mono, value))
         self.kline_interval = self.settings.get("kline_interval")
@@ -451,8 +704,9 @@ class QuoteWindow:
             self.kline_interval = "5m"
         self.show_kline = tk.BooleanVar(value=self.settings.get("show_kline", True) is not False)
         line = int(root.tk.call("font", "metrics", fonts[1], "-linespace"))
-        self.kline_size = (KLINE_BARS * KLINE_BAR_PX + 2, max(18, line + 4))
-        for column, minimum in enumerate((105, symbol_gap, 110, change_gap, 72, change_gap, measure("+999.99 USDT") + 4, change_gap)):
+        self.kline_size = self.base_kline_size = (KLINE_BARS * KLINE_BAR_PX + 2, max(18, line + 4))
+        self.column_widths = (105, symbol_gap, 110, change_gap, 72, change_gap, measure("+999.99 USDT") + 4, change_gap)
+        for column, minimum in enumerate(self.column_widths):
             self.body.columnconfigure(column, minsize=minimum)
         self.body.columnconfigure(0, weight=1)
         saved = self.settings.get("symbols")
@@ -469,8 +723,10 @@ class QuoteWindow:
                               bg=BASE, highlightthickness=0, bd=0)
             labels = labels + (chart,)
             for label in labels:
-                self.bind_drag(label)
+                label.configure(cursor="hand2")
+                self.bind_drag(label, name)
             self.rows[name] = labels
+        self.set_ui_scale(max(0.5, min(3.0, float(self.settings.get("ui_scale", 1.0)))))
         self.refresh_rows()
         root.update_idletasks()
         root.deiconify()
@@ -479,21 +735,22 @@ class QuoteWindow:
         x, y = self.restore_position()
         self.move(x, y)
         Thread(target=poll_positions, args=(self.book_events, self.book_stop), daemon=True).start()
+        Thread(target=poll_price_alerts, args=(self.alert_events, self.alert_stop), daemon=True).start()
         root.after(100, self.update_quotes)
 
-    def bind_drag(self, widget):
+    def bind_drag(self, widget, name=None):
         widget.bind("<ButtonPress-1>", self.begin_drag)
         widget.bind("<B1-Motion>", self.move_drag)
-        widget.bind("<ButtonRelease-1>", self.end_drag)
+        widget.bind("<ButtonRelease-1>", lambda event: self.end_drag(event, name))
         widget.bind("<Button-3>", lambda event: self.show_menu(event.x_root, event.y_root))
 
     def refresh_rows(self):
         for index, (name, labels) in enumerate(self.rows.items()):
             if self.enabled[name].get():
                 for column, label in zip((0, 2, 4, 6), labels):
-                    label.grid(row=index, column=column, sticky="e", pady=2)
+                    label.grid(row=index, column=column, sticky="e", pady=self.pixels(2))
                 if self.show_kline.get():
-                    labels[4].grid(row=index, column=8, sticky="e", pady=1)
+                    labels[4].grid(row=index, column=8, sticky="e", pady=self.pixels(1))
                 else:
                     labels[4].grid_remove()
             else:
@@ -516,12 +773,12 @@ class QuoteWindow:
                 self.kline_workers.pop(name).set()
 
         self.root.update_idletasks()
-        self.min_height = max(120, self.container.winfo_reqheight() + 12)
+        self.min_height = max(self.pixels(120), self.container.winfo_reqheight() + self.pixels(12))
         self.apply_size(self.width, self.height)
         self.grip.lift()
 
     def apply_size(self, width, height):
-        self.width = max(340, self.container.winfo_reqwidth(), width)
+        self.width = max(self.pixels(340), self.container.winfo_reqwidth(), width)
         self.height = max(self.min_height, height)
         self.root.geometry(f"{self.width}x{self.height}")
 
@@ -530,7 +787,7 @@ class QuoteWindow:
         self.body.pack_configure(expand=not self.expanded)
         if self.expanded:
             self.compact_height = self.height
-            self.details.pack(fill="both", expand=True, pady=(4, 0))
+            self.details.pack(fill="both", expand=True, pady=(self.pixels(4), 0))
             self.refresh_rows()
             class MonitorInfo(ctypes.Structure):
                 _fields_ = [("size", ctypes.c_uint32), ("monitor", wintypes.RECT),
@@ -557,18 +814,27 @@ class QuoteWindow:
     def render_records(self):
         now = time.time() * 1000
         prefix = "▾" if self.expanded else "▸"
-        fresh = self.book is not None and time.monotonic() - self.book_time <= BOOK_KEEP
+        lag = time.monotonic() - self.book_time
+        fresh = self.book is not None and lag <= BOOK_KEEP
+        start = midnight_ms()
+        active = self.book[0] if fresh else {}
+        marks = tuple((symbol, self.quotes.get(DISPLAY[symbol]),
+                       display_quote_is_live(self.quotes.get(DISPLAY[symbol]), self.available.get(DISPLAY[symbol]), now))
+                      for symbol in active)
+        key = (self.expanded, start, self.book if fresh else None, int(lag) if fresh and lag > 20 else 0, marks)
+        if key == self.record_render_key:
+            return
+        self.record_render_key = key
         blocks = []
         if fresh:
             positions, closed, capped = self.book
-            start = midnight_ms()
             trades = list(positions.values()) + [t for t in closed if exit_time(t) >= start]
             trades.sort(key=lambda t: (not bool(t.get("exit")), exit_time(t) if t.get("exit") else t["fill"]["timeMs"]), reverse=True)
             values = []
             for trade in trades:
                 name = DISPLAY[trade["symbol"]]
                 quote = self.quotes.get(name)
-                value, mark, fee = trade_value(trade, quote, self.available.get(name) and is_live(quote, now))
+                value, mark, fee = trade_value(trade, quote, display_quote_is_live(quote, self.available.get(name), now))
                 values.append(value)
                 if self.expanded:
                     rounded = round(value, 2) if value is not None else None
@@ -581,7 +847,6 @@ class QuoteWindow:
                 summary = f"{len(trades)} 单  ·  盈利待定  ·  总盈亏待报价"
             else:
                 summary = f"{len(trades)} 单  ·  盈利 {wins} 单  ·  合计 ${sum(values):+,.2f}"
-            lag = time.monotonic() - self.book_time
             if lag > 20:
                 summary += f"  ·  {int(lag)} 秒前"
             if self.expanded and trades:
@@ -605,20 +870,77 @@ class QuoteWindow:
                 self.detail_text.yview_moveto(scroll)
                 self.detail_content = content
 
+    def pixels(self, pixels):
+        return max(1, round(pixels * self.ui_scale)) if pixels else 0
+
+    def set_ui_scale(self, scale):
+        self.ui_scale = scale
+        px = self.pixels
+        for font, size in self.font_sizes:
+            font.configure(size=-max(1, round(size * scale)))
+        self.container.configure(padx=px(12), pady=px(9), highlightthickness=px(1))
+        self.history_button.configure(padx=px(1), pady=px(2))
+        self.history_button.pack_configure(pady=(px(4), 0))
+        if self.expanded:
+            self.details.pack_configure(pady=(px(4), 0))
+        self.grip.configure(padx=px(1))
+        self.scrollbar.configure(width=px(14))
+        for kind in self.record_kinds:
+            self.detail_text.tag_configure("bg_" + kind, lmargin1=px(6), lmargin2=px(6))
+        for column, minimum in enumerate(self.column_widths):
+            self.body.columnconfigure(column, minsize=px(minimum))
+        self.kline_size = tuple(px(value) for value in self.base_kline_size)
+        self.kline_drawn.clear()
+        for name, labels in self.rows.items():
+            for label in labels[:4]:
+                label.configure(padx=px(1))
+                if label.winfo_manager():
+                    label.grid_configure(pady=px(2))
+            chart = labels[4]
+            chart.configure(width=self.kline_size[0], height=self.kline_size[1])
+            if chart.winfo_manager():
+                chart.grid_configure(pady=px(1))
+                live = display_quote_is_live(self.quotes.get(name), self.available.get(name), time.time() * 1000)
+                self.draw_kline(name, chart, None, live)
+        self.root.update_idletasks()
+        self.min_height = max(px(120), self.container.winfo_reqheight() + px(12))
+
     def begin_resize(self, event):
-        self.resize_start = (event.x_root, event.y_root, self.width, self.height)
+        compact = self.compact_height if self.expanded else self.height
+        self.resize_start = (event.x_root, event.y_root, self.width, self.height, self.ui_scale, compact)
 
     def resize(self, event):
-        if self.resize_start is not None:
-            x, y, width, height = self.resize_start
-            self.apply_size(width + event.x_root - x, height + event.y_root - y)
+        if self.resize_start is None:
+            return
+        self.resize_point = (event.x_root, event.y_root)
+        if self.resize_job is None:
+            self.resize_job = self.root.after(25, self.apply_resize)
+
+    def apply_resize(self):
+        self.resize_job = None
+        if self.resize_start is None or self.resize_point is None:
+            return
+        turn_x, turn_y = self.resize_point
+        self.resize_point = None
+        x, y, width, height, start_scale, compact = self.resize_start
+        delta = max(((turn_x - x) / width, (turn_y - y) / height), key=abs)
+        scale = max(0.5, min(3.0, start_scale * (1 + delta)))
+        ratio = scale / start_scale
+        if scale != self.ui_scale:
+            self.set_ui_scale(scale)
+        if self.expanded:
+            self.compact_height = round(compact * ratio)
+        self.apply_size(round(width * ratio), round(height * ratio))
 
     def end_resize(self, _):
+        if self.resize_job is not None:
+            self.root.after_cancel(self.resize_job)
+            self.apply_resize()
         self.resize_start = None
         self.save()
 
     def show_menu(self, x, y):
-        menu = tk.Menu(self.root, tearoff=False, bg="#171c22", fg=TEXT, font=("Microsoft YaHei UI", 10))
+        menu = tk.Menu(self.root, tearoff=False, bg="#171c22", fg=TEXT, font=self.menu_font)
         for name, variable in self.enabled.items():
             menu.add_checkbutton(label=name, variable=variable, command=lambda name=name: self.toggle_symbol(name))
         menu.add_separator()
@@ -675,22 +997,48 @@ class QuoteWindow:
         high = max(bar[2] for bar in bars)
         low = min(bar[3] for bar in bars)
         span = high - low or abs(high) * 1e-6 or 1
-        pad = 1.5
+        scale = self.ui_scale
+        pad = 1.5 * scale
         y = lambda price: pad + (high - price) / span * (height - 2 * pad)
-        x0 = width - len(bars) * KLINE_BAR_PX
+        bar_width = KLINE_BAR_PX * scale
+        x0 = width - len(bars) * bar_width
         for index, (_, o, h, l, c) in enumerate(bars):
             color = (GREEN if c >= o else RED) if live else STALE
-            left = x0 + index * KLINE_BAR_PX
-            mid = left + 2
-            chart.create_line(mid, y(h), mid, y(l) + 1, fill=color)
+            left = x0 + index * bar_width
+            mid = left + 2 * scale
+            chart.create_line(mid, y(h), mid, y(l) + scale, fill=color, width=scale)
             top, bottom = sorted((y(o), y(c)))
-            chart.create_rectangle(left + 0.5, top, left + 3.5, max(bottom, top + 1), fill=color, outline=color)
+            chart.create_rectangle(left + 0.5 * scale, top, left + 3.5 * scale,
+                                   max(bottom, top + scale), fill=color, outline="")
 
     def toggle_topmost(self):
         self.root.attributes("-topmost", self.topmost.get())
         self.save()
 
+    def update_alerts(self):
+        try:
+            while True:
+                self.flash.ingest(self.alert_events.get_nowait())
+        except Empty:
+            pass
+        active = foreground_chart_symbol(self.user32)
+        if active != self.edge_symbol:
+            self.edge_symbol = active
+            self.edge_entered_at = int(time.time() * 1000)
+        pending = self.flash.pending.get(active)
+        if pending and self.edge_entered_at >= pending[1]:
+            self.flash.acknowledge(active)
+        lit = int(time.monotonic() / .6) % 2 == 0
+        for name, labels in self.rows.items():
+            entry = self.flash.pending.get(name)
+            background = ALERT_BACKGROUNDS[entry[0]] if entry and lit else BASE
+            if background != self.alert_backgrounds.get(name, BASE):
+                for label in labels:
+                    label.configure(bg=background)
+                self.alert_backgrounds[name] = background
+
     def update_quotes(self):
+        self.update_alerts()
         try:
             while True:
                 name, stop, quote = self.events.get_nowait()
@@ -727,7 +1075,7 @@ class QuoteWindow:
             if name not in self.workers:
                 continue
             quote = self.quotes.get(name)
-            live = self.available.get(name) and is_live(quote, now)
+            live = display_quote_is_live(quote, self.available.get(name), now)
             price_text, change_text, change_color = "—", "—", MUTED
             if quote is not None:
                 price, change = quote.price, quote.change
@@ -736,9 +1084,6 @@ class QuoteWindow:
                     rounded = round(change, 2) or 0.0
                     change_text = f"{rounded:+.2f}%" if rounded else "0.00%"
                     change_color = GREEN if rounded > 0 else RED if rounded < 0 else MUTED
-            labels[0].configure(fg=TEXT if live else STALE)
-            labels[1].configure(text=price_text, fg=PRICE if live else STALE)
-            labels[2].configure(text=change_text, fg=change_color if live else STALE)
             symbol = SYMBOLS[name][1]
             if positions is None:
                 amount, color = "待同步", STALE
@@ -747,7 +1092,13 @@ class QuoteWindow:
                 amount, color = amount_text(value, currency_of(symbol))
             else:
                 amount, color = "—", MUTED
-            labels[3].configure(text=amount, fg=color)
+            cells = ((name, TEXT if live else STALE), (price_text, PRICE if live else STALE),
+                     (change_text, change_color if live else STALE), (amount, color))
+            previous_cells = self.row_rendered.get(name, (None,) * 4)
+            for label, cell, previous in zip(labels[:4], cells, previous_cells):
+                if cell != previous:
+                    label.configure(text=cell[0], fg=cell[1])
+            self.row_rendered[name] = cells
             if self.show_kline.get() and self.enabled[name].get():
                 self.draw_kline(name, labels[4], quote, bool(live))
         if self.container.winfo_reqwidth() > self.width:
@@ -775,22 +1126,54 @@ class QuoteWindow:
         return default
 
     def begin_drag(self, event):
+        self.drag_start = (event.x_root, event.y_root)
         self.drag = (event.x_root - self.root.winfo_rootx(), event.y_root - self.root.winfo_rooty())
+        self.drag_moved = False
 
     def move_drag(self, event):
-        if self.drag is not None:
+        if self.drag is None:
+            return
+        distance = max(abs(event.x_root - self.drag_start[0]), abs(event.y_root - self.drag_start[1]))
+        if self.drag_moved or distance >= 5:
+            self.drag_moved = True
             self.move(event.x_root - self.drag[0], event.y_root - self.drag[1])
 
-    def end_drag(self, _):
+    def end_drag(self, event, name):
+        if self.drag is None:
+            return
+        self.move_drag(event)
         self.drag = None
-        self.save()
+        if self.drag_moved:
+            self.save()
+        elif name is not None:
+            try:
+                origin = chart_origin(self.settings.get("chart_origin"))
+                if not origin:
+                    value = simpledialog.askstring(
+                        "设置图表地址", "请输入 K 线工坊的 HTTPS 站点地址，例如 https://example.com",
+                        parent=self.root,
+                    )
+                    if value is None:
+                        return
+                    origin = chart_origin(value)
+                    if not origin:
+                        messagebox.showerror("地址无效", "请仅输入 HTTPS 站点地址，不含路径、登录信息或参数。", parent=self.root)
+                        return
+                    self.settings["chart_origin"] = origin
+                    self.save()
+                os.startfile("microsoft-edge:" + origin + "/live.html?symbol=" + SYMBOLS[name][1])
+            except OSError:
+                return
+            self.flash.acknowledge(name)
 
     def save(self):
         settings = {
             "position": [self.root.winfo_rootx(), self.root.winfo_rooty()],
             "topmost": self.topmost.get(),
+            "chart_origin": chart_origin(self.settings.get("chart_origin")),
             "symbols": [name for name in SYMBOLS if self.enabled[name].get()],
             "width": self.width,
+            "ui_scale": self.ui_scale,
             "height": self.compact_height if self.expanded else self.height,
             "native_pixels": True,
             "show_kline": self.show_kline.get(),
@@ -806,6 +1189,7 @@ class QuoteWindow:
     def close(self):
         self.save()
         self.book_stop.set()
+        self.alert_stop.set()
         for stop in (*self.workers.values(), *self.kline_workers.values()):
             stop.set()
         self.root.destroy()

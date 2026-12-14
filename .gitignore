@@ -1,0 +1,8 @@
+/settings.json
+/settings.tmp
+/alert-state.json
+/alert-state.tmp
+/__pycache__/
+/backup-*/
+/quote_window.*.py
+*.bak
