@@ -8,6 +8,7 @@ from http.client import HTTPException
 import json
 import math
 import os
+import subprocess
 from pathlib import Path
 from queue import Empty, Queue
 import re
@@ -59,6 +60,24 @@ ALERT_PATH = Path(__file__).with_name("alert-state.json")
 ALERT_BACKGROUNDS = {"up": "#176046", "down": "#8b2e3e"}
 EDGE_CHART_TITLE = re.compile(r"^K线工坊 · ([A-Z]+) · 实时行情(?: 和另外 [0-9]+ 个页面| and [0-9]+ more pages)?(?: - .+)? - Microsoft Edge$")
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def select_edge_chart(symbol, origin):
+    """Use Edge's selected chart tab if available. Exit 3 means no chart tab was found."""
+    helper = Path(__file__).with_name("Switch-KlineEdgeTab.ps1")
+    child = subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(helper), "-Origin", origin, "-Symbol", symbol],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    ctypes.windll.user32.AllowSetForegroundWindow(child.pid)
+    try:
+        return child.wait(timeout=14)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+        return 2
 
 
 def quote_urls(feed, symbol):
@@ -593,6 +612,10 @@ class QuoteWindow:
         self.root = root
         self.settings = load_settings()
         self.events = Queue()
+        self.edge_results = Queue()
+        self.edge_busy = False
+        self.edge_pending = None
+        self.last_edge_open = -float("inf")
         self.book_events = Queue()
         self.book_stop = Event()
         self.alert_stop = Event()
@@ -1038,6 +1061,7 @@ class QuoteWindow:
                 self.alert_backgrounds[name] = background
 
     def update_quotes(self):
+        self.poll_edge_switch()
         self.update_alerts()
         try:
             while True:
@@ -1146,25 +1170,56 @@ class QuoteWindow:
         if self.drag_moved:
             self.save()
         elif name is not None:
-            try:
-                origin = chart_origin(self.settings.get("chart_origin"))
+            origin = chart_origin(self.settings.get("chart_origin"))
+            if not origin:
+                value = simpledialog.askstring(
+                    "设置图表地址", "请输入 K 线工坊的 HTTPS 站点地址，例如 https://example.com",
+                    parent=self.root,
+                )
+                if value is None:
+                    return
+                origin = chart_origin(value)
                 if not origin:
-                    value = simpledialog.askstring(
-                        "设置图表地址", "请输入 K 线工坊的 HTTPS 站点地址，例如 https://example.com",
-                        parent=self.root,
-                    )
-                    if value is None:
-                        return
-                    origin = chart_origin(value)
-                    if not origin:
-                        messagebox.showerror("地址无效", "请仅输入 HTTPS 站点地址，不含路径、登录信息或参数。", parent=self.root)
-                        return
-                    self.settings["chart_origin"] = origin
-                    self.save()
+                    messagebox.showerror("地址无效", "请仅输入 HTTPS 站点地址，不含路径、登录信息或参数。", parent=self.root)
+                    return
+                self.settings["chart_origin"] = origin
+                self.save()
+            self.edge_pending = (name, origin)
+            self.start_edge_switch()
+
+    def start_edge_switch(self):
+        if self.edge_busy or self.edge_pending is None:
+            return
+        name, origin = self.edge_pending
+        self.edge_pending = None
+        self.edge_busy = True
+
+        def switch():
+            try:
+                code = select_edge_chart(SYMBOLS[name][1], origin)
+            except OSError:
+                code = 2
+            self.edge_results.put((name, origin, code))
+
+        Thread(target=switch, daemon=True).start()
+
+    def poll_edge_switch(self):
+        try:
+            name, origin, code = self.edge_results.get_nowait()
+        except Empty:
+            return
+        self.edge_busy = False
+        if code == 3 and time.monotonic() - self.last_edge_open >= 8:
+            try:
                 os.startfile("microsoft-edge:" + origin + "/live.html?symbol=" + SYMBOLS[name][1])
             except OSError:
-                return
+                pass
+            else:
+                self.last_edge_open = time.monotonic()
+                code = 0
+        if code == 0:
             self.flash.acknowledge(name)
+        self.start_edge_switch()
 
     def save(self):
         settings = {
