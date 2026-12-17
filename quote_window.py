@@ -26,13 +26,14 @@ import urllib.request
 TITLE = "K线工坊 · 实时报价"
 SYMBOLS = {
     "USTEC": ("mt5", "USTEC", 1),
+    "US500": ("mt5", "US500", 1),
     "XAUUSD": ("mt5", "XAUUSD", 2),
     "XAGUSD": ("mt5", "XAGUSD", 3),
     "BTCUSDT.P": ("bybit", "BTCUSDT", 1),
     "ETHUSDT.P": ("bybit", "ETHUSDT", 2),
 }
 # The same per-lot point values and fees as Kline Studio's src/live/fees.ts.
-POINT_VALUE = {"USTEC": 1, "XAUUSD": 100, "XAGUSD": 5000, "BTCUSDT": 1, "ETHUSDT": 1}
+POINT_VALUE = {"USTEC": 1, "US500": 1, "XAUUSD": 100, "XAGUSD": 5000, "BTCUSDT": 1, "ETHUSDT": 1}
 BASE = "#101317"
 BORDER = "#303842"
 TEXT = "#e7edf3"
@@ -58,16 +59,35 @@ PATH = Path(__file__).with_name("settings.json")
 ALERT_PATH = Path(__file__).with_name("alert-state.json")
 
 ALERT_BACKGROUNDS = {"up": "#176046", "down": "#8b2e3e"}
-EDGE_CHART_TITLE = re.compile(r"^K线工坊 · ([A-Z]+) · 实时行情(?: 和另外 [0-9]+ 个页面| and [0-9]+ more pages)?(?: - .+)? - Microsoft Edge$")
+EDGE_CHART_TITLE = re.compile(r"^K线工坊 · ([A-Z0-9]+) · 实时行情(?: 和另外 [0-9]+ 个页面| and [0-9]+ more pages)?(?: - .+)? - Microsoft Edge$")
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def edge_helper_command(origin):
+    helper = Path(__file__).with_name("Switch-KlineEdgeTab.ps1")
+    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(helper), "-Origin", origin]
+
+
+def visible_edge_symbols(hwnd, origin):
+    """Query visible same-site pane titles without activating Edge or changing its selection."""
+    try:
+        result = subprocess.run(
+            [*edge_helper_command(origin), "-InspectWindow", str(hwnd)], timeout=6,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    if result.returncode:
+        return set()
+    return {DISPLAY[s] for s in result.stdout.decode("ascii", "ignore").splitlines() if s in DISPLAY}
 
 
 def select_edge_chart(symbol, origin):
     """Use Edge's selected chart tab if available. Exit 3 means no chart tab was found."""
-    helper = Path(__file__).with_name("Switch-KlineEdgeTab.ps1")
     child = subprocess.Popen(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-         "-File", str(helper), "-Origin", origin, "-Symbol", symbol],
+        [*edge_helper_command(origin), "-Symbol", symbol],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
@@ -308,7 +328,7 @@ def open_positions(payload):
 
 BEIJING = timezone(timedelta(hours=8))
 DISPLAY = {symbol: name for name, (_, symbol, _) in SYMBOLS.items()}
-ALERT_SYMBOLS = {**DISPLAY, "XAUUSD.MT5": "XAUUSD", "XAGUSD.MT5": "XAGUSD"}
+ALERT_SYMBOLS = {**DISPLAY, "US500.MT5": "US500", "XAUUSD.MT5": "XAUUSD", "XAGUSD.MT5": "XAGUSD"}
 
 
 def alert_direction(row):
@@ -406,12 +426,12 @@ def chart_title_symbol(title):
     return DISPLAY.get(match[1]) if match else None
 
 
-def foreground_chart_symbol(user32):
+def foreground_window(user32):
     hwnd = user32.GetForegroundWindow()
     title = ctypes.create_unicode_buffer(512)
     if hwnd and user32.GetWindowTextW(hwnd, title, len(title)):
-        return chart_title_symbol(title.value)
-    return None
+        return hwnd, title.value.replace("\u200b", "")
+    return None, ""
 
 
 def fetch_price_alerts(port):
@@ -613,6 +633,9 @@ class QuoteWindow:
         self.settings = load_settings()
         self.events = Queue()
         self.edge_results = Queue()
+        self.pane_results = Queue()
+        self.pane_check_running = False
+        self.next_pane_check = 0.0
         self.edge_busy = False
         self.edge_pending = None
         self.last_edge_open = -float("inf")
@@ -622,8 +645,6 @@ class QuoteWindow:
         self.alert_events = Queue()
         self.flash = FlashAlerts(ALERT_PATH)
         self.alert_backgrounds = {}
-        self.edge_symbol = None
-        self.edge_entered_at = 0
         self.book = None
         self.expanded = False
         self.detail_content = None
@@ -736,6 +757,9 @@ class QuoteWindow:
         selected = {name for name in SYMBOLS if isinstance(saved, list) and name in saved}
         if not selected:
             selected = set(SYMBOLS)
+        elif not self.settings.get("us500_added"):
+            # Upgrade existing watchlists once. Later manual deselections persist.
+            selected.add("US500")
         self.enabled = {name: tk.BooleanVar(value=name in selected) for name in SYMBOLS}
         for name in SYMBOLS:
             labels = tuple(
@@ -1038,19 +1062,49 @@ class QuoteWindow:
         self.root.attributes("-topmost", self.topmost.get())
         self.save()
 
+    def acknowledge_visible_charts(self):
+        hwnd, title = foreground_window(self.user32)
+        active = chart_title_symbol(title)
+        if active:
+            self.flash.acknowledge(active)
+        # A split layout has a generic outer title. Only query Edge when alerts need it.
+        split = title.startswith("K线工坊 · 专业行情图表") and title.endswith("Microsoft Edge")
+        try:
+            checked, pending, visible = self.pane_results.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.pane_check_running = False
+            if split and hwnd == checked:
+                for name in visible:
+                    if name in pending and self.flash.pending.get(name) == pending[name]:
+                        self.flash.acknowledge(name)
+        if not self.flash.pending or not split:
+            self.next_pane_check = 0.0
+            return
+        if self.pane_check_running or self.edge_busy or time.monotonic() < self.next_pane_check:
+            return
+        origin = chart_origin(self.settings.get("chart_origin"))
+        if not origin:
+            return
+        self.pane_check_running = True
+        self.next_pane_check = time.monotonic() + 3
+        snapshot = self.flash.pending.copy()
+
+        def inspect():
+            self.pane_results.put((hwnd, snapshot, visible_edge_symbols(hwnd, origin)))
+
+        Thread(target=inspect, daemon=True).start()
+
     def update_alerts(self):
         try:
             while True:
                 self.flash.ingest(self.alert_events.get_nowait())
         except Empty:
             pass
-        active = foreground_chart_symbol(self.user32)
-        if active != self.edge_symbol:
-            self.edge_symbol = active
-            self.edge_entered_at = int(time.time() * 1000)
-        pending = self.flash.pending.get(active)
-        if pending and self.edge_entered_at >= pending[1]:
-            self.flash.acknowledge(active)
+        # A chart already in the foreground also counts when a new alert arrives.
+        if self.flash.pending or self.pane_check_running:
+            self.acknowledge_visible_charts()
         lit = int(time.monotonic() / .6) % 2 == 0
         for name, labels in self.rows.items():
             entry = self.flash.pending.get(name)
@@ -1226,6 +1280,7 @@ class QuoteWindow:
             "position": [self.root.winfo_rootx(), self.root.winfo_rooty()],
             "topmost": self.topmost.get(),
             "chart_origin": chart_origin(self.settings.get("chart_origin")),
+            "us500_added": True,
             "symbols": [name for name in SYMBOLS if self.enabled[name].get()],
             "width": self.width,
             "ui_scale": self.ui_scale,
